@@ -128,7 +128,7 @@ and the Quality cell is colour-coded green / amber / grey.
 
 **Web UI — search running**
 
-![Live progress while the browser drives Bing Maps](docs/screenshots/ui-running.png)
+<img width="614" height="275" alt="image" src="https://github.com/user-attachments/assets/bd2306a6-45a4-4088-9f34-029245ae45d5" />
 
 **Web UI — results**
 
