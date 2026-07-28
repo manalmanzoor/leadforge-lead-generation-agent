@@ -1,0 +1,11 @@
+# Screenshots referenced by README.md go here.
+#
+# Expected filenames (delete the matching README row for any you skip):
+#   ui-landing.png     the web UI before a search
+#   ui-running.png     the live progress panel mid-run
+#   ui-results.png     the results table and download button
+#   cli-run.png        a terminal run, including the summary block
+#   excel-output.png   the generated leads_<topic>.xlsx open in Excel
+#
+# PNG keeps text crisp. Full-window shots read better than cropped ones, and
+# ~1400px wide is plenty - GitHub scales images down to the README column.

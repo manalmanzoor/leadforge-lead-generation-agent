@@ -117,6 +117,33 @@ and the Quality cell is colour-coded green / amber / grey.
 
 ---
 
+## Screenshots
+
+<!-- Drop your images into docs/screenshots/ using these exact filenames and they
+     will appear here automatically. Delete any row you don't have a shot for. -->
+
+**Web UI — before a search**
+
+![LeadForge landing page](docs/screenshots/ui-landing.png)
+
+**Web UI — search running**
+
+![Live progress while the browser drives Bing Maps](docs/screenshots/ui-running.png)
+
+**Web UI — results**
+
+![Scored leads table with the spreadsheet download](docs/screenshots/ui-results.png)
+
+**CLI**
+
+![Terminal run with the summary block](docs/screenshots/cli-run.png)
+
+**The exported spreadsheet**
+
+![leads_<topic>.xlsx opened in Excel](docs/screenshots/excel-output.png)
+
+---
+
 ## How it works
 
 ```
@@ -308,8 +335,10 @@ lead-gen-agent/
 │   ├── enricher.py       # [4] ★ crawl the website for an email
 │   ├── scorer.py         # [5] High / Medium / Low
 │   └── exporter.py       # [6] styled leads_<topic>.xlsx
-└── tests/
-    └── test_agent.py     # offline suite: python tests/test_agent.py
+├── tests/
+│   └── test_agent.py     # offline suite: python tests/test_agent.py
+└── docs/
+    └── screenshots/      # images used by the Screenshots section above
 ```
 
 ## Troubleshooting
@@ -321,3 +350,15 @@ lead-gen-agent/
 | Results are from your own city, not the one you asked for | Same cause — qualify the location as above |
 | Fewer leads than `-n` | Bing served fewer results for that query — see above |
 | Few emails found | Normal: many small businesses publish only a contact form |
+
+---
+
+## 👩‍💻 Author
+
+**Manal Manzoor**  
+Software Engineering Student  
+COMSATS University Islamabad, Wah Campus
+
+GitHub: [@manalmanzoor](https://github.com/manalmanzoor)
+
+⭐ If you found this project interesting, consider giving it a star!
