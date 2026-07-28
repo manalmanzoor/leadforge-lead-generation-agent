@@ -124,7 +124,7 @@ and the Quality cell is colour-coded green / amber / grey.
 
 **Web UI — before a search**
 
-![LeadForge landing page](docs/screenshots/ui-landing.png)
+<img width="632" height="266" alt="image" src="https://github.com/user-attachments/assets/9d71621d-918b-4708-b0bb-fed850888d52" />
 
 **Web UI — search running**
 
@@ -132,15 +132,17 @@ and the Quality cell is colour-coded green / amber / grey.
 
 **Web UI — results**
 
-![Scored leads table with the spreadsheet download](docs/screenshots/ui-results.png)
+<img width="638" height="277" alt="image" src="https://github.com/user-attachments/assets/b11dcc9d-3398-41e0-9810-27819c39bd7c" />
 
 **CLI**
 
-![Terminal run with the summary block](docs/screenshots/cli-run.png)
+<img width="632" height="278" alt="image" src="https://github.com/user-attachments/assets/f9d0dc1e-a3d2-4437-b016-721b6402b1b7" />
+<img width="635" height="284" alt="image" src="https://github.com/user-attachments/assets/a2d2ed25-0c1c-4a1b-8d3f-c060ba60fa5b" />
+
 
 **The exported spreadsheet**
 
-![leads_<topic>.xlsx opened in Excel](docs/screenshots/excel-output.png)
+<img width="635" height="182" alt="image" src="https://github.com/user-attachments/assets/d8f93a44-e3e0-4fdf-9e14-d63501c8344b" />
 
 ---
 
