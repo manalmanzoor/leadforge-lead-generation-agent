@@ -1,0 +1,24 @@
+# virtual environments
+venv/
+.venv/
+env/
+
+# python bytecode
+__pycache__/
+*.py[cod]
+
+# dependency folders (never commit these)
+node_modules/
+
+# generated lead exports
+*.xlsx
+!sample_leads.xlsx
+
+# editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# local working notes - kept on disk, deliberately not published
+SUBMISSION_CHECKLIST.txt

@@ -1,0 +1,19 @@
+[theme]
+# Pinned to light rather than following the OS: the page is one white sheet on a
+# pale wash, and the quality colours are the spreadsheet's own fills, which are
+# mixed for a light background.
+base = "light"
+primaryColor = "#2563EB"
+# Matches the base of the gradient wash app.py paints, so there is no flash of a
+# different grey before the stylesheet lands.
+backgroundColor = "#F7F8FC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+font = "sans serif"
+
+[server]
+# The pipeline runs for minutes; don't let a slow run look like a dropped session.
+runOnSave = false
+
+[browser]
+gatherUsageStats = false

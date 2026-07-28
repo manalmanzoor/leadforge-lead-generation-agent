@@ -1,0 +1,2992 @@
+################################################################################
+#                                                                              #
+#                        LEAD GENERATION AGENT                                 #
+#              Complete project source - assignment submission                 #
+#                                                                              #
+################################################################################
+
+
+--------------------------------------------------------------------------------
+1. PROJECT DESCRIPTION
+--------------------------------------------------------------------------------
+
+A Python command-line agent that turns a plain-English prompt into a spreadsheet
+of sales leads. You give it something like "coffee shops in Austin, Texas" and it
+parses that sentence into a business category and a location, drives a real
+Chromium browser with Playwright to search Bing Maps, and collects the businesses
+it finds - name, phone number, website and street address. It then does the part
+that maps cannot do for you: it follows each business's own website, finds the
+contact or about page, and crawls it for an email address. Every lead is scored
+High / Medium / Low depending on how many contact channels were found, and the
+whole set is written to a styled Excel .xlsx file with the best leads at the top.
+Anything a business does not publish is simply left blank - a missing phone,
+email or website never crashes the run.
+
+
+--------------------------------------------------------------------------------
+2. FOLDER STRUCTURE
+--------------------------------------------------------------------------------
+
+    lead-agent/
+    |
+    +-- README.md              Full documentation (reproduced in section 4)
+    +-- requirements.txt       Python dependencies
+    +-- .gitignore             Excludes venv/, __pycache__/, node_modules/, *.xlsx
+    +-- main.py                CLI entry point - runs the pipeline, prints summary
+    +-- app.py                 Optional Streamlit web UI over the same pipeline
+    +-- sample_leads.xlsx      Example output file (binary - not reproducible here)
+    |
+    +-- agent/                 The agent package: one file per pipeline stage
+    |   |
+    |   +-- __init__.py        Package marker
+    |   +-- parser.py          [1] prompt -> {category, location}
+    |   +-- scraper.py         [2][3] Playwright -> Bing Maps -> raw leads
+    |   +-- enricher.py        [4] visits each website, crawls for an email
+    |   +-- scorer.py          [5] High / Medium / Low
+    |   +-- exporter.py        [6] styled leads_<topic>.xlsx
+    |
+    +-- tests/
+    |   +-- test_agent.py      Offline test suite (python tests/test_agent.py)
+    |
+    +-- .streamlit/
+        +-- config.toml        Theme for the web UI
+
+    Pipeline:
+        prompt
+          -> [1] parse intent      {category, location}
+          -> [2] browser search    Playwright opens Bing Maps
+          -> [3] extract listings  name, phone, website, address
+          -> [4] enrich            visit website, crawl /contact, find email
+          -> [5] score quality     High / Medium / Low
+          -> [6] export            leads_<topic>.xlsx, best leads first
+          -> [7] summary           query + number of leads + filename
+
+    NOTE ON app.py: the command-line tool satisfies every requirement on its
+    own, and needs neither app.py nor streamlit to run. app.py is an additional
+    Streamlit web interface built on top of the same agent modules - a
+    presentation layer, not a second implementation: it imports parser, scraper,
+    enricher, scorer and exporter exactly as main.py does, and contains no
+    scraping, enrichment or scoring logic of its own.
+
+        streamlit run app.py        # then open http://localhost:8501
+
+    It was driven end to end with a real browser as part of final testing
+    (search, live progress, results table, working .xlsx download, no
+    JavaScript errors), so it is included here rather than held back.
+
+    NOTE ON tests/: tests/test_agent.py is an offline suite - no pytest, no
+    network, 112 checks in under a second. It covers prompt parsing, the card
+    parsers, the email credibility filter and HTML extraction, the scoring
+    rules, and the exported workbook read back cell by cell. Run it with:
+
+        python tests/test_agent.py
+
+
+--------------------------------------------------------------------------------
+3. FULL SOURCE CODE
+--------------------------------------------------------------------------------
+
+
+===== requirements.txt =====
+
+playwright>=1.61
+beautifulsoup4
+openpyxl
+requests
+
+# Web UI only - the CLI (main.py) runs without this.
+streamlit>=1.40
+
+  (The command-line agent needs only the first four packages. streamlit is
+   listed for the optional web interface - see section 2.)
+
+
+===== .gitignore =====
+
+# virtual environments
+venv/
+.venv/
+env/
+
+# python bytecode
+__pycache__/
+*.py[cod]
+
+# dependency folders (never commit these)
+node_modules/
+
+# generated lead exports
+*.xlsx
+!sample_leads.xlsx
+
+# editor / OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+
+===== main.py =====
+
+"""Lead generation agent - CLI entry point.
+
+    python main.py "coffee shops in Seattle"
+    python main.py                 # prompts interactively
+
+Pipeline: parse -> scrape -> enrich -> score -> export -> summary.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from agent.enricher import enrich_email
+from agent.exporter import export_to_excel
+from agent.parser import build_query, parse_prompt
+from agent.scorer import score_lead
+from agent.scraper import search_leads
+
+DEFAULT_MAX_RESULTS = 20
+
+
+def _make_stdout_unbreakable() -> None:
+    """Never let an unprintable business name end a run.
+
+    Windows gives a redirected stdout the locale encoding (cp1252), not UTF-8.
+    Business names routinely contain characters that codec cannot represent -
+    an en-dash, a Japanese cafe name - and printing one raises
+    UnicodeEncodeError. That happens in the progress loop, *after* the minutes
+    of scraping and before the export, so a single accented name would throw
+    away the entire run's work.
+
+    errors="replace" keeps the console's own encoding (so accented Latin names
+    still render properly) and degrades anything unrepresentable to "?" instead
+    of raising.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, OSError, ValueError):
+            pass  # already-wrapped or exotic stream - not worth failing over
+
+
+def run(
+    prompt: str,
+    max_results: int = DEFAULT_MAX_RESULTS,
+    show_browser: bool = False,
+) -> int:
+    """Run the full pipeline. Returns the number of leads saved."""
+    parsed = parse_prompt(prompt)
+    category, location = parsed["category"], parsed["location"]
+    query = build_query(category, location)
+
+    if not query:
+        print("Could not read a business type from that prompt.")
+        print('Try something like: "coffee shops in Seattle"')
+        return 0
+
+    print(f"\nSearching Bing Maps for: {query}")
+    if not location:
+        print("  note: no location found in the prompt - results may be broad.")
+    if show_browser:
+        print("  opening a visible browser window - don't close it mid-run.")
+
+    leads = search_leads(
+        category, location, max_results=max_results, headless=not show_browser
+    )
+
+    if not leads:
+        # Report the empty result honestly rather than inventing placeholder
+        # rows - a lead file with fake businesses in it is worse than no file.
+        print("\nNo businesses found for that search.")
+        if location:
+            # Bing geocodes the location from the prompt, and an ambiguous city
+            # name ("Portland") makes it fall back to the machine's own area.
+            # Adding a state or country resolves it.
+            print(f'Bing could not pin down "{location}". Try adding a state or country,')
+            print(f'  e.g. "{category} in {location}, Oregon" instead of "{category} in {location}".')
+        else:
+            print("Try adding a location, e.g. \"coffee shops in Seattle\".")
+        return 0
+
+    print(f"Found {len(leads)} businesses. Crawling their websites for emails...")
+
+    with_site = sum(1 for lead in leads if lead.get("website"))
+    print(f"  {with_site} of {len(leads)} publish a website to crawl.\n")
+
+    for index, lead in enumerate(leads, start=1):
+        lead["email"] = enrich_email(lead.get("website", ""))
+        lead["quality"] = score_lead(lead)
+
+        marker = lead["email"] or "-"
+        print(f"  [{index:>2}/{len(leads)}] {lead['name'][:36]:38} {marker}")
+
+    filename = export_to_excel(leads, category or query)
+    _print_summary(query, leads, filename)
+    return len(leads)
+
+
+def _print_summary(query: str, leads: list, filename: str) -> None:
+    counts = {"High": 0, "Medium": 0, "Low": 0}
+    for lead in leads:
+        counts[lead.get("quality", "Low")] = counts.get(lead.get("quality", "Low"), 0) + 1
+
+    emails = sum(1 for lead in leads if lead.get("email"))
+    phones = sum(1 for lead in leads if lead.get("phone"))
+
+    print("\n" + "=" * 52)
+    print(" LEAD GENERATION SUMMARY")
+    print("=" * 52)
+    print(f" Search query      : {query}")
+    print(f" Leads collected   : {len(leads)}")
+    print(f" Emails enriched   : {emails}/{len(leads)}")
+    print(f" Phone numbers     : {phones}/{len(leads)}")
+    print(f" Quality           : {counts['High']} High / "
+          f"{counts['Medium']} Medium / {counts['Low']} Low")
+    print(f" Saved to          : {filename}")
+    print("=" * 52 + "\n")
+
+
+def main() -> None:
+    _make_stdout_unbreakable()
+
+    parser = argparse.ArgumentParser(
+        description="Find businesses from a natural-language prompt and export scored leads to Excel."
+    )
+    parser.add_argument("prompt", nargs="*", help='e.g. "coffee shops in Seattle"')
+    parser.add_argument(
+        "-n", "--max-results", type=int, default=DEFAULT_MAX_RESULTS,
+        help=f"maximum leads to collect (default {DEFAULT_MAX_RESULTS})",
+    )
+    parser.add_argument(
+        "--show-browser", action="store_true",
+        help="run Chromium visibly so you can watch it drive the map",
+    )
+    args = parser.parse_args()
+
+    prompt = " ".join(args.prompt).strip()
+    if not prompt:
+        try:
+            prompt = input("Enter a lead prompt (e.g. 'coffee shops in Seattle'): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return
+
+    if not prompt:
+        print('Please provide a prompt, e.g. "coffee shops in Seattle".')
+        sys.exit(1)
+
+    try:
+        run(
+            prompt,
+            max_results=max(1, args.max_results),
+            show_browser=args.show_browser,
+        )
+    except KeyboardInterrupt:
+        print("\nInterrupted - nothing was saved.")
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== agent/__init__.py =====
+
+"""Lead generation agent package.
+
+Each module is one pipeline stage:
+    parser   -> prompt to {category, location}
+    scraper  -> Bing Maps listings via Playwright
+    enricher -> follow the website, crawl for a contact email
+    scorer   -> High / Medium / Low by field completeness
+    exporter -> styled leads_<topic>.xlsx
+"""
+
+__version__ = "1.0.0"
+
+
+===== agent/parser.py =====
+
+"""[1] Intent parsing: natural-language prompt -> {category, location}.
+
+Deliberately regex/keyword based rather than LLM based. The prompts this agent
+takes are short and formulaic ("coffee shops in America"), so a split on the
+last " in " is honest, dependency-free and instantly explainable. Swapping this
+for an LLM call is listed as future work in the README, not faked here.
+"""
+
+import re
+
+# Words people put in front of the thing they actually want, e.g.
+# "find me dentists in Berlin" -> we only care about "dentists".
+_LEAD_IN = re.compile(
+    r"^\s*(?:please\s+)?"
+    r"(?:find|get|fetch|search(?:\s+for)?|look\s+up|give|show|list|scrape|collect)"
+    r"(?:\s+me)?(?:\s+(?:a|an|some|all|the))?\s+",
+    re.IGNORECASE,
+)
+
+# Trailing noise like "... in Berlin please" or "... in Berlin."
+_TRAILING = re.compile(r"[\s.,!?]+(?:please|thanks|thank\s+you)?[\s.,!?]*$", re.IGNORECASE)
+
+_SPLIT_ON = " in "
+
+
+def parse_prompt(prompt: str) -> dict:
+    """Extract the business category and target location from a prompt.
+
+    "coffee shops in America"          -> {"category": "coffee shops", "location": "America"}
+    "find me dentists in Berlin"       -> {"category": "dentists", "location": "Berlin"}
+    "law firms in Austin, Texas"       -> {"category": "law firms", "location": "Austin, Texas"}
+    "plumbers"                         -> {"category": "plumbers", "location": ""}
+
+    Never raises: a prompt with no " in " is treated as an all-category prompt
+    with an empty location, and the caller decides what to do with that.
+    """
+    text = (prompt or "").strip()
+    if not text:
+        return {"category": "", "location": ""}
+
+    text = _LEAD_IN.sub("", text)
+    text = _TRAILING.sub("", text)
+
+    # A location-only prompt ("in Berlin") has no leading space before "in",
+    # so the split below would miss it and call the whole thing a category.
+    leading_in = re.match(r"^in\s+(.*)$", text, re.IGNORECASE)
+    if leading_in:
+        return {"category": "", "location": _clean(leading_in.group(1))}
+
+    # Split on the LAST " in " so "bed in breakfast places in Rome" keeps the
+    # location as "Rome" rather than "breakfast places in Rome".
+    lowered = text.lower()
+    idx = lowered.rfind(_SPLIT_ON)
+
+    if idx == -1:
+        return {"category": _clean(text), "location": ""}
+
+    category = _clean(text[:idx])
+    location = _clean(text[idx + len(_SPLIT_ON):])
+
+    # "in" was the first word of a location-only prompt ("in Berlin") - keep the
+    # location, leave the category blank rather than inventing one.
+    if not category:
+        return {"category": "", "location": location}
+
+    return {"category": category, "location": location}
+
+
+def build_query(category: str, location: str) -> str:
+    """The exact string typed into the map search box."""
+    category = (category or "").strip()
+    location = (location or "").strip()
+    if category and location:
+        return f"{category} in {location}"
+    return category or location
+
+
+def topic_slug(category: str, location: str) -> str:
+    """Filename-safe topic used for leads_<topic>.xlsx."""
+    raw = f"{category}_{location}".strip("_") or "leads"
+    slug = re.sub(r"[^a-z0-9]+", "_", raw.lower()).strip("_")
+    return slug[:60] or "leads"
+
+
+def _clean(value: str) -> str:
+    return re.sub(r"\s+", " ", _strip_invisibles(value)).strip(" ,.-")
+
+
+def _strip_invisibles(value: str) -> str:
+    """Remove BOMs and zero-width characters.
+
+    Piping a prompt in from a shell can prepend a UTF-8 BOM (U+FEFF), and
+    copy-pasting from a webpage can carry zero-width joiners. Either one ends
+    up inside the search string and quietly wrecks the query.
+    """
+    return re.sub(r"[\ufeff\u200b-\u200d\u2060]", "", value or "")
+
+
+===== agent/scraper.py =====
+
+"""[2][3] Browser automation: drive Bing Maps and extract business listings.
+
+Why Playwright: the results panel is rendered by JavaScript after the map
+settles, so the scraper needs auto-waiting rather than fixed sleeps.
+
+Why Bing Maps: Google Maps actively fights automation and mutates its DOM;
+Bing is markedly more stable to drive. It also hands us a gift - every result
+card carries a `data-entity` attribute holding a JSON blob of the business
+record (title, address, phone, website). Reading that JSON is far more durable
+than scraping rendered text, because Bing's visible CSS classes are hashed
+module names (`listingItem_fPE1q`) that rotate between deployments.
+
+Extraction is therefore layered:
+    1. parse the `data-entity` JSON               (primary - structured, exact)
+    2. fall back to parsing the card's innerText  (if the JSON ever disappears)
+Every field is individually guarded: a missing phone or website yields "",
+never an exception.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from urllib.parse import quote, urlparse
+
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+from playwright.sync_api import sync_playwright
+
+# A real desktop UA - Bing serves a stripped-down page to obvious bots.
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+)
+
+# Durable anchors only. `[role='listitem']` is an accessibility contract, and
+# `b_maglistcard` / `data-entity` are data attributes - none of them are the
+# hashed CSS-module classes that change between Bing deployments.
+LISTING_SELECTOR = "[role='listitem']"
+ENTITY_SELECTOR = "[data-entity]"
+
+# Pacing when the browser is visible. Applies to every Playwright call,
+# including the polling counts, so keep it small - enough to make the scrolling
+# legible in a demo without tripling the runtime.
+VISIBLE_SLOW_MO = 100
+
+SEARCH_ATTEMPTS = 3        # retries when Bing's geocode misses (see search_leads)
+MIN_CREDIBLE_RESULTS = 2   # a panel with fewer real listings than this is a miss
+
+# Result-loading budget. Bing streams cards in unpredictably, so _load_more_results
+# waits on a clock rather than a fixed number of scrolls.
+INITIAL_SETTLE = 3500  # ms: let the first batch finish rendering before scrolling
+LOAD_BUDGET = 30.0     # seconds: hard cap on trying to load more results
+QUIET_PERIOD = 5.0     # seconds with no new cards before we call it the end
+
+# Note: Bing decides how many results a query deserves. Some searches return a
+# ~24-card scrollable panel, others return a 5-card summary that never grows no
+# matter how long you wait. The agent reports what Bing served - it does not
+# pad the list to reach max_results.
+
+_PHONE_RE = re.compile(r"(?:\+?\d[\d\s().-]{7,}\d)")
+_RATING_RE = re.compile(r"^\d(?:\.\d)?/5\b|\(\d+(?:\.\d+)?K? reviews?\)", re.IGNORECASE)
+_HOURS_RE = re.compile(r"\b(open|closed|opens|closes|24 hours)\b", re.IGNORECASE)
+
+
+def search_leads(
+    category: str,
+    location: str,
+    max_results: int = 20,
+    headless: bool = True,
+) -> list:
+    """Search Bing Maps for "<category> in <location>" and return raw leads.
+
+    Returns a list of dicts with keys: name, phone, website, address, location.
+    Any field Bing does not publish comes back as "" - never None, never a
+    crash. Returns [] if the search genuinely found nothing; the caller is
+    responsible for reporting that honestly rather than inventing rows.
+
+    Set headless=False to watch Chromium drive the map - useful for demos and
+    for debugging a selector that has stopped matching.
+    """
+    query = " in ".join(part for part in (category.strip(), location.strip()) if part)
+    if not query:
+        return []
+
+    leads: list = []
+    playwright = browser = None
+
+    try:
+        playwright = sync_playwright().start()
+        # slow_mo only when visible: it makes the scrolling watchable instead of
+        # a blur, and costs nothing in the normal headless path.
+        browser = playwright.chromium.launch(
+            headless=headless,
+            slow_mo=0 if headless else VISIBLE_SLOW_MO,
+        )
+        url = f"https://www.bing.com/maps?q={quote(query)}"
+
+        # Bing geocodes the location from the query text, and it does not always
+        # succeed: sometimes it ignores "in Portland" and centres the map on the
+        # client's own IP instead, leaving a panel with no real listings on it.
+        # That miss is transient, so retry rather than reporting a false empty.
+        for attempt in range(1, SEARCH_ATTEMPTS + 1):
+            context = browser.new_context(
+                user_agent=USER_AGENT,
+                viewport={"width": 1440, "height": 950},
+                locale="en-US",
+            )
+            try:
+                page = context.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+
+                # Auto-wait for the panel instead of guessing a sleep length.
+                try:
+                    page.wait_for_selector(LISTING_SELECTOR, timeout=30000)
+                except PlaywrightTimeoutError:
+                    continue
+
+                _load_more_results(page, max_results)
+                leads = _extract_listings(page, location, max_results)
+            finally:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+
+            # A healthy search returns a panel of businesses. One or none means
+            # the geocode almost certainly missed - try again with a fresh page.
+            if len(leads) >= MIN_CREDIBLE_RESULTS or attempt == SEARCH_ATTEMPTS:
+                break
+            print(f"  [scraper] sparse results, retrying ({attempt}/{SEARCH_ATTEMPTS - 1})...")
+
+    except Exception as exc:  # one bad run must never take the process down
+        print(f"  [scraper] search failed: {type(exc).__name__}: {exc}")
+    finally:
+        # Always tear the browser down, even on an exception mid-scrape.
+        for closer in (browser, playwright):
+            try:
+                if closer is browser and browser is not None:
+                    browser.close()
+                elif closer is playwright and playwright is not None:
+                    playwright.stop()
+            except Exception:
+                pass
+
+    return leads
+
+
+def _load_more_results(page, max_results: int) -> None:
+    """Scroll the results panel until enough cards load or it stops growing.
+
+    `wait_for_selector` returns on the *first* card, but Bing streams the rest
+    of the batch in over the following seconds, and how long that takes varies
+    run to run. Counting a fixed number of times is therefore racy - an early
+    snapshot sees 5 of 24 and wrongly concludes the list has ended.
+
+    So this waits on a clock, not on iterations: keep scrolling until we have
+    enough cards, or until the count has genuinely stopped changing for
+    QUIET_PERIOD seconds, or until the overall budget runs out.
+
+    Order matters: scrolling *before* the first batch has finished rendering
+    disrupts it and leaves the panel stuck at a handful of cards, so the
+    initial settle below is load-bearing, not a superstition.
+    """
+    page.wait_for_timeout(INITIAL_SETTLE)
+
+    deadline = time.monotonic() + LOAD_BUDGET
+    last_change = time.monotonic()
+    previous = -1
+
+    while time.monotonic() < deadline:
+        count = page.locator(LISTING_SELECTOR).count()
+        if count >= max_results:
+            return
+
+        if count != previous:
+            previous = count
+            last_change = time.monotonic()
+        elif time.monotonic() - last_change >= QUIET_PERIOD:
+            return  # no new cards for a while - this really is the end
+
+        # Scroll the panel that actually owns the listings, rather than the
+        # window - the map itself swallows wheel events and zooms instead.
+        try:
+            page.evaluate(
+                """(selector) => {
+                    const items = document.querySelectorAll(selector);
+                    const last = items[items.length - 1];
+                    if (!last) return;
+                    last.scrollIntoView({ block: 'end' });
+                    let node = last.parentElement;
+                    while (node) {
+                        if (node.scrollHeight > node.clientHeight + 40) {
+                            node.scrollTop = node.scrollHeight;
+                            return;
+                        }
+                        node = node.parentElement;
+                    }
+                }""",
+                LISTING_SELECTOR,
+            )
+        except Exception:
+            return
+
+        page.wait_for_timeout(1000)  # be polite; let the next batch render
+
+
+def _extract_listings(page, location: str, max_results: int) -> list:
+    """Pull structured records out of the result cards."""
+    try:
+        cards = page.locator(LISTING_SELECTOR).all()
+    except Exception:
+        return []
+
+    leads: list = []
+    seen: set = set()
+
+    for card in cards:
+        if len(leads) >= max_results:
+            break
+
+        lead = _lead_from_card(card, location)
+        if not lead or not lead["name"]:
+            continue
+
+        # Bing repeats a business across panel sections; de-dupe on name+address.
+        key = (lead["name"].lower(), lead["address"].lower())
+        if key in seen:
+            continue
+        seen.add(key)
+
+        leads.append(lead)
+
+    return leads
+
+
+def _lead_from_card(card, location: str) -> dict:
+    """Primary path: the data-entity JSON. Fallback: the card's visible text."""
+    lead = {"name": "", "phone": "", "website": "", "address": "", "location": location}
+
+    # --- primary: structured JSON attached to the card -----------------------
+    try:
+        node = card.locator(ENTITY_SELECTOR).first
+        if node.count():
+            entity = json.loads(node.get_attribute("data-entity") or "{}").get("entity", {})
+
+            # Not every role=listitem is a business. On degenerate queries Bing
+            # renders UI cards ("Directions") in the same panel, and those would
+            # otherwise be exported as leads. Real listings are tagged Business.
+            entry_name = _clean(entity.get("entryName"))
+            card_type = _clean(node.get_attribute("data-type"))
+            if (entry_name or card_type) and "business" not in f"{entry_name}{card_type}".lower():
+                return lead  # name stays "" so the caller skips it
+
+            lead["name"] = _clean(entity.get("title"))
+            lead["address"] = _clean(entity.get("address"))
+            lead["phone"] = _clean(entity.get("phone"))
+            lead["website"] = _clean_website(entity.get("website"))
+    except Exception:
+        pass  # fall through to the text parser below
+
+    # --- fallback: parse whatever the card renders ---------------------------
+    # Only used to fill gaps, and only when the card actually looks like a
+    # business listing. Bing puts plain UI cards ("Directions") in this same
+    # panel with no entity data; without this guard they become leads.
+    if not lead["name"] or not lead["address"]:
+        try:
+            text = card.inner_text(timeout=2000)
+            parsed = _parse_card_text(text)
+            if lead["name"] or parsed["address"] or parsed["phone"]:
+                for field in ("name", "address", "phone"):
+                    if not lead[field]:
+                        lead[field] = parsed[field]
+        except Exception:
+            pass
+
+    # `data-n` is the plainest name Bing exposes - last resort for the name.
+    if not lead["name"]:
+        try:
+            lead["name"] = _clean(card.locator("[data-n]").first.get_attribute("data-n"))
+        except Exception:
+            pass
+
+    return lead
+
+
+def _parse_card_text(text: str) -> dict:
+    """Recover name / address / phone from a card's rendered text.
+
+    Cards look like:
+        Onda Origins Cafe & Roastery
+        4.5/5 (71 reviews)
+        Cafe
+        5600 Rainier Ave S, Seattle
+        Closed - Opens 7 AM - +1 206-313-9765
+    """
+    parsed = {"name": "", "address": "", "phone": ""}
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    if not lines:
+        return parsed
+
+    parsed["name"] = lines[0]
+
+    for line in lines[1:]:
+        if not parsed["phone"]:
+            match = _PHONE_RE.search(line)
+            # Guard against review counts ("(401 reviews)") matching as phones.
+            if match and not _RATING_RE.search(line):
+                digits = re.sub(r"\D", "", match.group(0))
+                if 9 <= len(digits) <= 15:
+                    parsed["phone"] = match.group(0).strip()
+
+        if not parsed["address"]:
+            if _RATING_RE.search(line) or _HOURS_RE.search(line):
+                continue
+            # An address line reliably carries a comma and a street number.
+            if "," in line and re.search(r"\d", line):
+                parsed["address"] = line
+
+    return parsed
+
+
+def _clean(value) -> str:
+    """Everything missing becomes "" - the checklist's blank-not-crash rule."""
+    if not value:
+        return ""
+    return re.sub(r"\s+", " ", str(value)).strip()
+
+
+def _clean_website(value) -> str:
+    """Keep only real http(s) URLs; drop Bing's internal redirect stubs."""
+    url = _clean(value)
+    if not url:
+        return ""
+    if not url.startswith(("http://", "https://")):
+        url = f"http://{url}"
+    try:
+        host = urlparse(url).netloc.lower()
+    except Exception:
+        return ""
+    if not host or "bing.com" in host or "microsoft.com" in host:
+        return ""
+    return url
+
+
+===== agent/enricher.py =====
+
+"""[4] ★ Email enrichment - the step that makes these leads usable.
+
+Maps do not publish email addresses. Bing gives us a website URL and nothing
+more, so this module follows that URL, hunts down the contact/about page, and
+extracts an address. This is the difference between a business directory and a
+list a salesperson can actually work.
+
+No browser here on purpose: contact pages are ordinary static HTML, so
+requests + BeautifulSoup is an order of magnitude faster than booting Chromium
+for each site. Playwright earns its keep on the JS-heavy map; it would be dead
+weight here.
+
+Everything fails soft. A dead domain, an expired certificate, a 403, a site
+that hangs - all return "" so one bad website can never end the run.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from urllib.parse import urljoin, urlparse
+
+import requests
+from bs4 import BeautifulSoup
+
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+    ),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
+
+REQUEST_TIMEOUT = 12
+CRAWL_DELAY = 0.6  # be polite - never hammer a small business's server
+MAX_PAGES = 3      # homepage + at most two contact-ish pages
+
+# Ranked: the earlier the keyword, the more likely the page lists an email.
+CONTACT_KEYWORDS = ("contact", "about", "impressum", "reach-us", "get-in-touch")
+
+# Image sprites and asset hashes are the classic regex false positives -
+# "logo@2x.png" matches the email pattern perfectly.
+_ASSET_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico",
+    ".css", ".js", ".woff", ".woff2", ".ttf", ".mp4", ".pdf",
+)
+
+# Addresses that belong to tooling/CDNs/placeholders, not to the business.
+_JUNK_DOMAINS = (
+    "example.com", "example.org", "domain.com", "yourdomain.com",
+    "email.com", "sentry.io", "sentry-cdn.com", "wixpress.com",
+    "squarespace.com", "godaddy.com", "wordpress.org", "w3.org",
+    "schema.org", "googlemail.com.png", "cloudflare.com", "jquery.com",
+)
+
+_JUNK_LOCALS = ("example", "your-email", "youremail", "email@", "user@", "name@")
+
+# Plenty of small businesses genuinely use a free mailbox
+# (bennucoffee@gmail.com), so an off-domain address is only trustworthy when it
+# sits on one of these. An off-domain address on some *other* company's domain
+# is almost always the web designer or booking platform who built the site -
+# a real email, but for the wrong business. Better to leave the cell blank.
+_FREEMAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "hotmail.com",
+    "hotmail.co.uk", "outlook.com", "live.com", "msn.com", "aol.com",
+    "icloud.com", "me.com", "mac.com", "protonmail.com", "proton.me",
+    "gmx.com", "gmx.de", "mail.com", "zoho.com", "yandex.com", "btinternet.com",
+}
+
+# Prose runs words together across punctuation ("...facebook page@dr.bengregory"),
+# which matches the email regex perfectly. Requiring a real TLD kills those:
+# any 2-letter ccTLD (.uk, .pk, .de) plus the gTLDs a business actually uses.
+_VALID_TLDS = {
+    "com", "net", "org", "edu", "gov", "mil", "int", "info", "biz", "name",
+    "io", "ai", "app", "dev", "xyz", "online", "site", "shop", "store", "tech",
+    "agency", "digital", "studio", "design", "media", "news", "blog", "email",
+    "cafe", "coffee", "bar", "restaurant", "clinic", "dental", "health", "care",
+    "law", "legal", "group", "team", "company", "business", "services",
+    "life", "live", "world", "today", "center", "centre", "club", "eu", "asia",
+}
+
+
+def enrich_email(website_url: str) -> str:
+    """Follow a business website and return the first credible email, or "".
+
+    Strategy, cheapest and most reliable first:
+        1. mailto: links on the homepage   - unambiguous, it IS an email
+        2. emails in the homepage markup
+        3. repeat both on the contact/about page
+    An email on the business's own domain wins over a generic one (a Gmail
+    address in a footer is usually the webmaster, not the business).
+    """
+    url = _normalise(website_url)
+    if not url:
+        return ""
+
+    site_domain = _registrable_domain(url)
+    fallback = ""  # credible but off-domain; used only if nothing better shows up
+
+    # Fetch the homepage once and reuse it for both scanning and link discovery.
+    homepage_html = _fetch(url)
+    if not homepage_html:
+        return ""
+
+    for email in _emails_from_html(homepage_html):
+        if _on_domain(email, site_domain):
+            return email  # best possible match - stop immediately
+        if not fallback and _is_usable_offdomain(email):
+            fallback = email
+
+    # Homepages often only link to the email; the contact page usually prints it.
+    for link in _contact_links(homepage_html, url)[: MAX_PAGES - 1]:
+        html = _fetch(link)
+        if not html:
+            continue
+        for email in _emails_from_html(html):
+            if _on_domain(email, site_domain):
+                return email
+            if not fallback and _is_usable_offdomain(email):
+                fallback = email
+
+    return fallback
+
+
+def _is_usable_offdomain(email: str) -> bool:
+    """An off-domain address is only the business's own if it's free mail."""
+    return email.split("@", 1)[-1] in _FREEMAIL_DOMAINS
+
+
+def _contact_links(html: str, base_url: str) -> list:
+    """Find links most likely to lead to a contact page, best first."""
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        return []
+
+    scored = []
+    for anchor in soup.select("a[href]"):
+        href = anchor.get("href") or ""
+        if not href or href.startswith(("mailto:", "tel:", "#", "javascript:")):
+            continue
+
+        haystack = f"{href} {anchor.get_text(' ', strip=True)}".lower()
+        for rank, keyword in enumerate(CONTACT_KEYWORDS):
+            if keyword in haystack:
+                try:
+                    absolute = urljoin(base_url, href)
+                except Exception:
+                    break
+                # Never wander off to a different domain (social links etc).
+                if _registrable_domain(absolute) == _registrable_domain(base_url):
+                    scored.append((rank, absolute))
+                break
+
+    scored.sort(key=lambda pair: pair[0])
+
+    ordered, seen = [], set()
+    for _, link in scored:
+        if link not in seen:
+            seen.add(link)
+            ordered.append(link)
+    return ordered
+
+
+def _emails_from_html(html: str) -> list:
+    """Extract credible emails: mailto: links first, then page markup."""
+    found, seen = [], set()
+
+    def add(candidate: str) -> None:
+        email = candidate.strip().strip(".,;:()<>[]'\"").lower()
+        if email and email not in seen and _is_credible(email):
+            seen.add(email)
+            found.append(email)
+
+    try:
+        soup = BeautifulSoup(html, "html.parser")
+    except Exception:
+        soup = None
+
+    # 1. mailto: hrefs - the strongest signal available.
+    if soup is not None:
+        for anchor in soup.select('a[href^="mailto:"]'):
+            href = anchor.get("href") or ""
+            address = href[7:].split("?")[0]
+            for match in EMAIL_RE.finditer(address):
+                add(match.group(0))
+
+    # 2. Visible text - avoids matching asset URLs buried in <script>/<style>.
+    if soup is not None:
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+        for match in EMAIL_RE.finditer(soup.get_text(" ", strip=True)):
+            add(match.group(0))
+
+    # 3. Raw markup as a last resort - catches emails held in attributes.
+    if not found:
+        for match in EMAIL_RE.finditer(html):
+            add(match.group(0))
+
+    return found
+
+
+def _is_credible(email: str) -> bool:
+    """Filter the regex's well-known false positives."""
+    if email.count("@") != 1:
+        return False
+
+    local, domain = email.split("@", 1)
+    if len(local) < 2 or "." not in domain or len(domain) < 4:
+        return False
+
+    # "logo@2x.png", "sprite@3x.jpg" - assets, not people.
+    if email.endswith(_ASSET_SUFFIXES):
+        return False
+    if re.fullmatch(r"\d+x", local) or re.fullmatch(r"\d+x", domain.split(".")[0]):
+        return False
+
+    if any(junk in domain for junk in _JUNK_DOMAINS):
+        return False
+    if any(email.startswith(junk) for junk in _JUNK_LOCALS):
+        return False
+
+    # Long hex strings are cache-busting hashes, not mailboxes.
+    if re.fullmatch(r"[0-9a-f]{16,}", local):
+        return False
+
+    tld = domain.rsplit(".", 1)[-1]
+    if not re.fullmatch(r"[a-z]{2,}", tld):
+        return False
+    return len(tld) == 2 or tld in _VALID_TLDS
+
+
+def _fetch(url: str) -> str:
+    """GET a page, returning "" on any failure whatsoever."""
+    time.sleep(CRAWL_DELAY)
+    try:
+        response = requests.get(
+            url, headers=HEADERS, timeout=REQUEST_TIMEOUT, allow_redirects=True
+        )
+        if response.status_code != 200:
+            return ""
+        if "html" not in response.headers.get("Content-Type", "").lower():
+            return ""
+        return response.text or ""
+    except Exception:
+        # Dead domain, TLS error, timeout, redirect loop - all simply mean
+        # "no email available from this site".
+        return ""
+
+
+def _normalise(website_url) -> str:
+    url = str(website_url or "").strip()
+    if not url:
+        return ""
+    if not url.startswith(("http://", "https://")):
+        url = f"http://{url}"
+    try:
+        return url if urlparse(url).netloc else ""
+    except Exception:
+        return ""
+
+
+def _registrable_domain(url: str) -> str:
+    """Host without the www. prefix - good enough to compare same-site links."""
+    try:
+        host = urlparse(url).netloc.lower().split(":")[0]
+    except Exception:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _on_domain(email: str, site_domain: str) -> bool:
+    """True if the email lives on the business's own domain."""
+    if not site_domain:
+        return False
+    email_domain = email.split("@", 1)[-1]
+    root = ".".join(site_domain.split(".")[-2:])
+    return bool(root) and email_domain.endswith(root)
+
+
+===== agent/scorer.py =====
+
+"""[5] Lead quality scoring.
+
+A lead is only worth a salesperson's time if they can actually reach the
+business, so the score is simply how many of the three contact channels we
+managed to fill in. Keeping the rule to "count the channels" makes the column
+trivially defensible: High means reachable three different ways.
+"""
+
+from __future__ import annotations
+
+# Best first - the exporter sorts on this order.
+QUALITY_ORDER = ["High", "Medium", "Low"]
+
+CONTACT_FIELDS = ("email", "phone", "website")
+
+
+def score_lead(lead: dict) -> str:
+    """High if email + phone + website, Medium if any two, Low otherwise."""
+    filled = sum(1 for field in CONTACT_FIELDS if str(lead.get(field) or "").strip())
+    if filled == 3:
+        return "High"
+    if filled == 2:
+        return "Medium"
+    return "Low"
+
+
+def score_leads(leads: list) -> list:
+    """Attach a 'quality' key to every lead in place and return the list."""
+    for lead in leads:
+        lead["quality"] = score_lead(lead)
+    return leads
+
+
+def sort_key(lead: dict):
+    """Sort best-first, then alphabetically so repeated runs are stable."""
+    quality = lead.get("quality") or score_lead(lead)
+    rank = QUALITY_ORDER.index(quality) if quality in QUALITY_ORDER else len(QUALITY_ORDER)
+    return (rank, str(lead.get("name") or "").lower())
+
+
+===== agent/exporter.py =====
+
+"""[6] Excel export - styled, sorted, and ready to hand to a salesperson.
+
+openpyxl over csv because the point of the Quality column is that you can see
+it at a glance: bold header, frozen top row, colour-filled quality cells and
+clickable website links. The file should look designed, not dumped.
+"""
+
+from __future__ import annotations
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
+
+from .parser import topic_slug
+from .scorer import score_lead, sort_key
+
+HEADERS = ["Business Name", "Email", "Phone Number", "Website", "Location", "Quality"]
+COLUMN_WIDTHS = [34, 32, 18, 40, 40, 10]
+
+HEADER_FILL = PatternFill(fill_type="solid", fgColor="1F4E79")
+HEADER_FONT = Font(bold=True, color="FFFFFF", size=11)
+
+QUALITY_FILLS = {
+    "High": PatternFill(fill_type="solid", fgColor="C6EFCE"),    # green
+    "Medium": PatternFill(fill_type="solid", fgColor="FFEB9C"),  # amber
+    "Low": PatternFill(fill_type="solid", fgColor="D9D9D9"),     # grey
+}
+QUALITY_FONTS = {
+    "High": Font(color="006100", bold=True),
+    "Medium": Font(color="9C6500"),
+    "Low": Font(color="666666"),
+}
+
+LINK_FONT = Font(color="0563C1", underline="single")
+
+
+def export_to_excel(leads: list, topic: str) -> str:
+    """Write leads to leads_<topic>.xlsx, best leads first. Returns the filename.
+
+    An empty lead list still produces a valid workbook with just the header
+    row - an honest empty result, never invented filler rows.
+    """
+    filename = f"leads_{topic_slug(topic, '')}.xlsx"
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "Leads"
+
+    sheet.append(HEADERS)
+    for cell in sheet[1]:
+        cell.font = HEADER_FONT
+        cell.fill = HEADER_FILL
+        cell.alignment = Alignment(horizontal="center", vertical="center")
+    sheet.row_dimensions[1].height = 22
+
+    for lead in sorted(leads, key=sort_key):
+        quality = lead.get("quality") or score_lead(lead)
+        sheet.append(
+            [
+                _text(lead.get("name")),
+                _text(lead.get("email")),
+                _text(lead.get("phone")),
+                _text(lead.get("website")),
+                # Prefer the specific street address; fall back to the
+                # searched location so the column is never needlessly blank.
+                _text(lead.get("address")) or _text(lead.get("location")),
+                quality,
+            ]
+        )
+
+        row = sheet.max_row
+        _style_quality(sheet.cell(row=row, column=6), quality)
+        _style_link(sheet.cell(row=row, column=4))
+        _style_link(sheet.cell(row=row, column=2), mailto=True)
+
+    for index, width in enumerate(COLUMN_WIDTHS, start=1):
+        sheet.column_dimensions[get_column_letter(index)].width = width
+
+    sheet.freeze_panes = "A2"
+    sheet.auto_filter.ref = f"A1:F{max(sheet.max_row, 1)}"
+
+    workbook.save(filename)
+    return filename
+
+
+def _style_quality(cell, quality: str) -> None:
+    cell.fill = QUALITY_FILLS.get(quality, QUALITY_FILLS["Low"])
+    cell.font = QUALITY_FONTS.get(quality, QUALITY_FONTS["Low"])
+    cell.alignment = Alignment(horizontal="center")
+
+
+def _style_link(cell, mailto: bool = False) -> None:
+    """Make websites and emails clickable, but never break on odd values."""
+    value = str(cell.value or "").strip()
+    if not value:
+        return
+    try:
+        cell.hyperlink = f"mailto:{value}" if mailto else value
+        cell.font = LINK_FONT
+    except Exception:
+        pass  # a malformed URL is not worth losing the row over
+
+
+def _text(value) -> str:
+    """Missing data becomes an empty cell, never the string 'None'."""
+    return "" if value is None else str(value).strip()
+
+
+===== app.py =====
+
+"""Streamlit UI for the lead generation agent.
+
+This is a *wrapper*, not a second implementation. Every stage still comes from
+the agent package - parser, scraper, enricher, scorer, exporter - exactly as the
+CLI uses them. The only thing this file adds is presentation and progress.
+
+It deliberately does not call main.run(): that function is the CLI's
+presentation layer (it prints to stdout and cannot report progress to a UI).
+
+    streamlit run app.py
+"""
+
+from __future__ import annotations
+
+import html
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import streamlit as st
+
+from agent.enricher import enrich_email
+from agent.exporter import export_to_excel
+from agent.parser import build_query, parse_prompt
+from agent.scorer import QUALITY_ORDER, score_lead, sort_key
+from agent.scraper import search_leads
+
+APP_NAME = "LeadForge"
+TAGLINE = "Turn a sentence into a sales pipeline."
+
+HELP_MAX_LEADS = (
+    "An upper bound, not a promise. Bing decides how many results a query "
+    "actually returns, and the agent never pads the list to reach this number."
+)
+
+# (icon, query). The icon is only decoration - the query is what gets searched,
+# and these three are the ones the README documents as reliable for a demo.
+EXAMPLE_QUERIES = [
+    ("☕", "coffee shops in Austin, Texas"),
+    ("\U0001F9B7", "dentists in Manchester"),
+    ("\U0001F9C1", "bakeries in Chicago"),
+]
+
+# Two sets of quality colours, because they do two different jobs.
+#
+# The pills reuse the spreadsheet's own fills verbatim (agent/exporter.py) so the
+# page and the exported file are visibly the same product. Those fills are pale
+# by design - fine behind a word, since the tier is always spelled out.
+#
+# The meter is a different job: its segments sit side by side and get compared,
+# so they need colours that are actually separable. The pale fills are not -
+# green against amber measures ΔE 8.6 to normal vision, below the readable floor.
+# These stronger steps measure ΔE 20.8 normal / 9.1 protan instead. Grey stays
+# deliberately neutral: "Low" is the absence of contact routes, not a hue.
+QUALITY_STYLES = {
+    "High": {"bg": "#C6EFCE", "fg": "#046C3B"},
+    "Medium": {"bg": "#FFEB9C", "fg": "#8A5B00"},
+    "Low": {"bg": "#E4E7EC", "fg": "#5B6472"},
+}
+QUALITY_METER = {"High": "#1BAF7A", "Medium": "#EDA100", "Low": "#8A8A8A"}
+
+# Inline SVG rather than an icon font: no external request, and it inherits
+# currentColor so one glyph works in every tint below.
+ICONS = {
+    "search": (
+        '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4.3-4.3"/>'
+    ),
+    "people": (
+        '<path d="M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1"/>'
+        '<circle cx="9" cy="7" r="4"/><path d="M22 19v-1a4 4 0 0 0-3-3.9"/>'
+        '<path d="M16 3.1a4 4 0 0 1 0 7.8"/>'
+    ),
+    "target": (
+        '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/>'
+        '<circle cx="12" cy="12" r="1.5"/>'
+    ),
+    "shield": (
+        '<path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6z"/>'
+        '<path d="M9 12.5l2 2 4-4.5"/>'
+    ),
+    "rocket": (
+        '<path d="M12 3c3.5 1.5 6 5 6 9l-3 3H9l-3-3c0-4 2.5-7.5 6-9z"/>'
+        '<circle cx="12" cy="10" r="1.6"/><path d="M9 15l-2 5 5-2 5 2-2-5"/>'
+    ),
+    "chart": (
+        '<path d="M4 20h16"/><path d="M7 20v-6"/><path d="M12 20V7"/>'
+        '<path d="M17 20v-9"/>'
+    ),
+    "bolt": '<path d="M13 2L5 13h5l-1 9 8-11h-5l1-9z"/>',
+    # A concave four-point star reads as a sparkle at small sizes; a convex one
+    # collapses into a plus sign by about 14px.
+    "sparkle": (
+        '<path d="M12 4C12.7 9 15 11.3 20 12c-5 .7-7.3 3-8 8'
+        '-.7-5-3-7.3-8-8 5-.7 7.3-3 8-8z"/>'
+    ),
+    "help": (
+        '<circle cx="12" cy="12" r="9"/>'
+        '<path d="M9.5 9.2a2.6 2.6 0 0 1 5 .9c0 1.7-2.5 2.1-2.5 2.6"/>'
+        '<path d="M12 16.6h.01"/>'
+    ),
+}
+
+# The four cards below the fold. Every claim here has to be one the agent
+# actually delivers - see the note in render_features().
+FEATURES = [
+    ("target", "#2563EB", "#EFF4FF", "Prompt Targeting",
+     "Reads the business type and location out of your sentence"),
+    ("shield", "#0E9F6E", "#E9F8F1", "Scored Leads",
+     "Ranked High / Medium / Low by how many ways you can reach them"),
+    ("rocket", "#7C4DEE", "#F3EFFE", "Email Enrichment",
+     "Crawls each business site for the address maps never publish"),
+    ("chart", "#E08600", "#FEF4E4", "Sales Ready",
+     "Download a styled spreadsheet and start your outreach"),
+]
+
+
+def _icon(name: str, size: int = 18, stroke: float = 1.7, fill: bool = False) -> str:
+    """Wrap one of the ICONS paths in an <svg> at the requested size."""
+    paint = 'fill="currentColor" stroke="none"' if fill else (
+        f'fill="none" stroke="currentColor" stroke-width="{stroke}" '
+        'stroke-linecap="round" stroke-linejoin="round"'
+    )
+    return (
+        f'<svg viewBox="0 0 24 24" width="{size}" height="{size}" {paint} '
+        f'aria-hidden="true">{ICONS[name]}</svg>'
+    )
+
+
+# --------------------------------------------------------------------------
+# Pipeline
+# --------------------------------------------------------------------------
+
+def run_pipeline(prompt: str, max_results: int, panel) -> dict:
+    """parse -> scrape -> enrich -> score -> export, reporting progress as it goes.
+
+    `panel` is a st.empty() the caller has already placed on the page, so the
+    progress card appears where the layout wants it rather than wherever this
+    function happened to be called from.
+    """
+    parsed = parse_prompt(prompt)
+    category, location = parsed["category"], parsed["location"]
+    query = build_query(category, location)
+
+    result = {
+        "query": query,
+        "category": category,
+        "location": location,
+        "leads": [],
+        "filename": "",
+        "data": b"",
+    }
+
+    if not query:
+        result["error"] = "Could not read a business type from that prompt."
+        return result
+
+    started = time.time()
+
+    # --- phase 1: scrape -----------------------------------------------------
+    # Two reasons this runs on a worker thread rather than inline:
+    #
+    #   1. Playwright's sync API refuses to run in a thread that owns a live
+    #      asyncio event loop, which Streamlit's script runner can have. Left
+    #      unguarded it fails *silently* - search_leads catches the error and
+    #      returns zero leads, so the UI would report "no businesses found" for
+    #      what is really a crash. A plain worker thread has no loop of its own.
+    #   2. It frees this thread to keep repainting the progress panel. The
+    #      scrape is opaque from out here, so the panel shows a travelling wave
+    #      plus a live elapsed clock - without the clock a 60-second wait reads
+    #      as a hung page.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(search_leads, category, location, max_results)
+        while not future.done():
+            _render_run_panel(
+                panel,
+                phase="Searching Bing Maps",
+                note=f"Driving a real browser for “{query}” "
+                     "— usually 30-60 seconds.",
+                elapsed=time.time() - started,
+                indeterminate=True,
+            )
+            time.sleep(0.35)
+        leads = future.result()
+
+    if not leads:
+        panel.empty()
+        result["leads"] = []
+        return result
+
+    # --- phase 2: enrich -----------------------------------------------------
+    # A loop we own, so this bar reports real progress rather than a guess.
+    found = 0
+    for index, lead in enumerate(leads, start=1):
+        website = lead.get("website", "")
+        _render_run_panel(
+            panel,
+            phase="Crawling websites for emails",
+            note=_pretty_domain(website) or "no website to crawl",
+            elapsed=time.time() - started,
+            fraction=(index - 1) / len(leads),
+            counter=f"{index}/{len(leads)} · {found} found",
+        )
+
+        lead["email"] = enrich_email(website)
+        lead["quality"] = score_lead(lead)
+        if lead["email"]:
+            found += 1
+
+    # --- phase 3: export -----------------------------------------------------
+    filename = export_to_excel(leads, category or query)
+    path = Path(filename)
+    result["filename"] = filename
+    result["data"] = path.read_bytes() if path.exists() else b""
+
+    _render_run_panel(
+        panel,
+        phase=f"Done — {len(leads)} leads, {found} with an email",
+        note=f"Spreadsheet ready: {filename}",
+        elapsed=time.time() - started,
+        fraction=1.0,
+        done=True,
+    )
+
+    result["leads"] = leads
+    return result
+
+
+def _render_run_panel(placeholder, phase: str, note: str, elapsed: float,
+                      fraction: float = 0.0, counter: str = "",
+                      indeterminate: bool = False, done: bool = False) -> None:
+    """Re-render the live progress card in place.
+
+    Streamlit's own st.status renders collapsed default chrome that hides the
+    detail and clashes with the rest of the page, so the panel is hand-built.
+
+    The scrape phase gets a travelling wave rather than a percentage, because
+    out here we genuinely do not know how far along it is - a bar creeping
+    toward a made-up number would be a lie about progress we cannot measure.
+    """
+    minutes, seconds = divmod(int(elapsed), 60)
+    clock = f"{minutes}m {seconds:02d}s" if minutes else f"{seconds}s"
+
+    if done:
+        mark = f'<span class="lf-run-mark lf-run-mark-done">{_icon("sparkle", 18, fill=True)}</span>'
+    else:
+        mark = '<span class="lf-run-mark"><span class="lf-radar"></span></span>'
+
+    if indeterminate:
+        # Two offset sine paths sliding past each other - the same shape as the
+        # mockup, and honest about being a heartbeat rather than a measurement.
+        visual = (
+            '<div class="lf-wave"><svg viewBox="0 0 240 40" preserveAspectRatio="none">'
+            '<path d="M0 20 Q 30 2 60 20 T 120 20 T 180 20 T 240 20"/>'
+            '<path d="M0 20 Q 30 2 60 20 T 120 20 T 180 20 T 240 20"/>'
+            "</svg></div>"
+        )
+    else:
+        visual = (
+            '<div class="lf-run-track">'
+            f'<div class="lf-run-fill" style="width:{fraction * 100:.1f}%"></div>'
+            "</div>"
+        )
+
+    # Assembled flat, with no newlines at all. An indented template here is a
+    # trap: when `counter` is empty the placeholder leaves a whitespace-only
+    # line, markdown reads that as the end of the raw-HTML block, and every
+    # element after it - the clock included - silently stops rendering.
+    counter_html = (
+        f'<div class="lf-run-counter">{html.escape(counter)}</div>' if counter else ""
+    )
+    placeholder.markdown(
+        f'<div class="lf-run{" lf-run-done" if done else ""}">'
+        f"{mark}"
+        f'<div class="lf-run-body">'
+        f'<div class="lf-run-phase">{html.escape(phase)}</div>'
+        f'<div class="lf-run-note">{html.escape(note)}</div>'
+        f"</div>"
+        f'<div class="lf-run-visual">{visual}{counter_html}</div>'
+        f'<div class="lf-run-clock">{clock}</div>'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+
+# --------------------------------------------------------------------------
+# Rendering
+# --------------------------------------------------------------------------
+
+def render_header() -> None:
+    """Wordmark on the left, what-this-is badge on the right."""
+    st.markdown(
+        f"""
+        <div class="lf-header">
+          <div class="lf-brand-group">
+            <span class="lf-logo">
+              <!-- A horseshoe magnet: outer arc, inner arc, and the two pole
+                   faces capped flat, plus one sparkle. Drawn as strokes so it
+                   stays legible at 26px on the gradient. -->
+              <svg viewBox="0 0 24 24" width="27" height="27" aria-hidden="true"
+                   fill="none" stroke="#fff" stroke-width="2.1"
+                   stroke-linecap="round" stroke-linejoin="round">
+                <path d="M6 6.5v5.5a6 6 0 0 0 12 0V6.5"/>
+                <path d="M10.2 6.5v5.5a1.8 1.8 0 0 0 3.6 0V6.5"/>
+                <path d="M6 6.5h4.2M13.8 6.5H18"/>
+                <path d="M19.4 17.6l.5 1.5 1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5
+                         1.5-.5z" fill="#fff" stroke-width="1"/>
+              </svg>
+            </span>
+            <div>
+              <div class="lf-brand">Lead<span class="lf-brand-accent">Forge</span></div>
+              <p class="lf-tagline">{TAGLINE}</p>
+            </div>
+          </div>
+          <div class="lf-badge">
+            <span class="lf-badge-icon">{_icon('bolt', 17, fill=True)}</span>
+            <div>
+              <div class="lf-badge-title">Browser-Driven Lead Discovery</div>
+              <div class="lf-badge-sub">Real Chromium, real listings, no guessing</div>
+            </div>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_search_card() -> tuple:
+    """The prompt box and the Find Leads button. Returns (prompt, clicked)."""
+    with st.container(key="lf_search"):
+        st.markdown(
+            f"""<div class="lf-card-head">
+                  <span class="lf-card-icon">{_icon('search', 18)}</span>
+                  <span class="lf-card-label">What leads do you need?</span>
+                </div>""",
+            unsafe_allow_html=True,
+        )
+
+        left, right = st.columns([5, 1.35], vertical_alignment="bottom")
+        with left:
+            prompt = st.text_input(
+                "Prompt", key="prompt_input", label_visibility="collapsed",
+                placeholder="coffee shops in Austin, Texas",
+            )
+        with right:
+            clicked = st.button("Find Leads", type="primary", use_container_width=True)
+
+        st.markdown(
+            f"""<div class="lf-hint">{_icon('sparkle', 14, fill=True)}
+                  <span>Describe the business type and where to look. Qualify
+                  ambiguous cities — <em>Portland, Oregon</em> rather than
+                  <em>Portland</em>.</span>
+                </div>""",
+            unsafe_allow_html=True,
+        )
+
+    return prompt, clicked
+
+
+def render_examples(scope: str, label: str = "Try an example") -> None:
+    """A row of one-click example prompts.
+
+    `scope` only namespaces the widget keys - Streamlit requires every button on
+    the page to have a unique key, and this renders in two places (under the
+    search box, and again in the empty state as a way out).
+
+    Clicking one fills the box rather than searching immediately: a scrape takes
+    minutes, so starting one on a stray click would be a poor trade.
+    """
+    st.markdown(f'<div class="lf-eyebrow">{html.escape(label)}</div>',
+                unsafe_allow_html=True)
+
+    # Highlight the chip that matches what is currently in the box, so the page
+    # shows which example is loaded instead of leaving all three looking unused.
+    current = str(st.session_state.get("prompt_input") or "").strip().lower()
+
+    columns = st.columns([1] * len(EXAMPLE_QUERIES) + [0.55])
+    for index, (icon, example) in enumerate(EXAMPLE_QUERIES):
+        with columns[index]:
+            st.button(
+                f"{icon} {example}",
+                key=f"example_{scope}_{index}",
+                on_click=_use_example,
+                args=(example,),
+                use_container_width=True,
+            )
+        if example.lower() == current:
+            # Streamlit stamps st-key-<key> on the widget's container, which is
+            # the only per-widget hook it exposes - no wrapper div needed.
+            st.markdown(
+                f"<style>.st-key-example_{scope}_{index} button "
+                "{ border-color:#2563EB !important; background:#EFF4FF !important;"
+                "  color:#1D4ED8 !important; }</style>",
+                unsafe_allow_html=True,
+            )
+
+
+def render_max_leads() -> int:
+    """The 'Maximum leads' card. Returns the chosen upper bound."""
+    with st.container(key="lf_slider"):
+        # A real third column for the help icon rather than absolute positioning:
+        # Streamlit's own vertical blocks are position:relative, so an absolutely
+        # positioned child anchors to one of those instead of to this card.
+        left, right, helper = st.columns([1, 2.5, 0.14], vertical_alignment="center")
+        with left:
+            # Read the live value so the big number matches the thumb. The
+            # widget below owns the key, so this is last frame's value on the
+            # first paint only - and that is the default it is about to render.
+            value = int(st.session_state.get("max_leads", 10))
+            st.markdown(
+                f"""<div class="lf-card-head lf-slider-head">
+                      <span class="lf-card-icon">{_icon('people', 18)}</span>
+                      <div>
+                        <div class="lf-slider-label">Maximum leads</div>
+                        <div class="lf-slider-value">{value}</div>
+                      </div>
+                    </div>""",
+                unsafe_allow_html=True,
+            )
+        with right:
+            # No help= here: collapsing the label hides Streamlit's tooltip icon
+            # along with it, so the text would be unreachable. The title on the
+            # icon below carries it instead.
+            max_results = st.slider(
+                "Maximum leads", min_value=5, max_value=30, value=10, step=5,
+                key="max_leads", label_visibility="collapsed",
+            )
+        with helper:
+            st.markdown(
+                f'<span class="lf-slider-help" title="{HELP_MAX_LEADS}">'
+                f'{_icon("help", 17)}</span>',
+                unsafe_allow_html=True,
+            )
+    return max_results
+
+
+def render_features() -> None:
+    """Four cards describing what the agent does.
+
+    Every line here is deliberately something the pipeline actually does. The
+    parser is regex over the prompt, not a model (agent/parser.py says so, and
+    the README lists LLM parsing as future work), nothing is "verified", and a
+    ten-lead run takes minutes rather than seconds - so none of those get
+    claimed. A front-end that oversells the agent makes the honest empty state
+    two screens down read as a bug.
+    """
+    cards = "".join(
+        f"""<div class="lf-feature" style="--accent:{accent};--tint:{tint}">
+              <span class="lf-feature-icon">{_icon(icon, 19)}</span>
+              <div class="lf-feature-title">{html.escape(title)}</div>
+              <div class="lf-feature-body">{html.escape(body)}</div>
+            </div>"""
+        for icon, accent, tint, title, body in FEATURES
+    )
+    st.markdown(f'<div class="lf-features">{cards}</div>', unsafe_allow_html=True)
+
+
+def render_metrics(leads: list) -> None:
+    total = len(leads)
+    emails = sum(1 for lead in leads if lead.get("email"))
+    phones = sum(1 for lead in leads if lead.get("phone"))
+    high = sum(1 for lead in leads if lead.get("quality") == "High")
+    pct = f"{round(emails / total * 100)}% enriched" if total else ""
+
+    cards = [
+        ("Leads found", total, "from the map search"),
+        ("With email", emails, pct),
+        ("With phone", phones, "direct dial"),
+        ("High quality", high, "reachable 3 ways"),
+    ]
+
+    st.markdown(
+        '<div class="lf-metrics">'
+        + "".join(
+            f"""<div class="lf-metric">
+                  <div class="lf-metric-value">{value}</div>
+                  <div class="lf-metric-label">{html.escape(label)}</div>
+                  <div class="lf-metric-sub">{html.escape(sub)}</div>
+                </div>"""
+            for label, value, sub in cards
+        )
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
+
+def render_quality_strip(leads: list) -> None:
+    total = len(leads) or 1
+    counts = {tier: sum(1 for l in leads if l.get("quality") == tier)
+              for tier in QUALITY_ORDER}
+
+    # A 2px surface gap between segments, so touching fills stay countable
+    # rather than blending into one band.
+    segments = "".join(
+        f'<div class="lf-seg" style="width:{counts[tier] / total * 100:.4f}%;'
+        f'background:{QUALITY_METER[tier]}"></div>'
+        for tier in QUALITY_ORDER
+        if counts[tier]
+    )
+    legend = "".join(
+        f'<span class="lf-legend-item">'
+        f'<span class="lf-dot" style="background:{QUALITY_METER[tier]}"></span>'
+        f"<strong>{counts[tier]}</strong> {tier}</span>"
+        for tier in QUALITY_ORDER
+    )
+
+    st.markdown(
+        f'<div class="lf-quality"><div class="lf-bar">{segments}</div>'
+        f'<div class="lf-legend">{legend}</div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def render_table(leads: list) -> None:
+    """Hand-rendered table - a raw dataframe dump would lose the links and pills."""
+    rows = []
+    # Same sort key the exporter uses, so the page and the spreadsheet agree.
+    for lead in sorted(leads, key=sort_key):
+        quality = lead.get("quality", "Low")
+        style = QUALITY_STYLES.get(quality, QUALITY_STYLES["Low"])
+        name = html.escape(lead.get("name") or "Unknown")
+        address = html.escape(lead.get("address") or lead.get("location") or "")
+        email = lead.get("email") or ""
+        phone = lead.get("phone") or ""
+        website = lead.get("website") or ""
+
+        email_cell = (
+            f'<a href="mailto:{html.escape(email)}">{html.escape(email)}</a>'
+            if email else '<span class="lf-blank">&mdash;</span>'
+        )
+        phone_cell = html.escape(phone) if phone else '<span class="lf-blank">&mdash;</span>'
+        site_cell = (
+            f'<a href="{html.escape(website)}" target="_blank" rel="noopener">'
+            f"{html.escape(_pretty_domain(website))}</a>"
+            if website else '<span class="lf-blank">&mdash;</span>'
+        )
+
+        rows.append(
+            f"""<tr>
+              <td><div class="lf-name">{name}</div>
+                  <div class="lf-addr">{address}</div></td>
+              <td>{email_cell}</td>
+              <td class="lf-nowrap">{phone_cell}</td>
+              <td>{site_cell}</td>
+              <td><span class="lf-pill" style="background:{style['bg']};color:{style['fg']}">
+                  {quality}</span></td>
+            </tr>"""
+        )
+
+    # The sort is not self-evident from the rows alone, and it is the reason the
+    # table is useful - say so rather than leaving it to be inferred.
+    st.markdown(
+        f'<div class="lf-table-cap">{len(rows)} '
+        f'{"lead" if len(rows) == 1 else "leads"} &middot; '
+        "most reachable first</div>",
+        unsafe_allow_html=True,
+    )
+
+    st.markdown(
+        f"""<div class="lf-table-wrap"><table class="lf-table">
+              <thead><tr>
+                <th>Business</th><th>Email</th><th>Phone</th>
+                <th>Website</th><th>Quality</th>
+              </tr></thead>
+              <tbody>{''.join(rows)}</tbody>
+            </table></div>""",
+        unsafe_allow_html=True,
+    )
+
+
+def render_empty_state(location: str) -> None:
+    """Bing's geocode fallback is the usual cause - explain it and offer a way out."""
+    reason = (
+        f"Bing could not pin down <strong>{html.escape(location)}</strong> and fell back "
+        "to your own location. Ambiguous city names do this — adding a state or "
+        "country usually fixes it."
+        if location else
+        "The search returned no businesses. Adding a location makes the search far "
+        "more reliable."
+    )
+    st.markdown(
+        f"""<div class="lf-empty">
+              <div class="lf-empty-mark">{_icon('search', 22)}</div>
+              <div class="lf-empty-title">No businesses found</div>
+              <p class="lf-empty-body">{reason}</p>
+            </div>""",
+        unsafe_allow_html=True,
+    )
+    render_examples("empty", label="Try one of these instead")
+
+
+def _use_example(example: str) -> None:
+    st.session_state["prompt_input"] = example
+    st.session_state.pop("result", None)
+
+
+def _pretty_domain(url: str) -> str:
+    """Strip the scheme so links read as domains rather than URLs."""
+    if not url:
+        return ""
+    cleaned = url.split("://", 1)[-1]
+    if cleaned.startswith("www."):
+        cleaned = cleaned[4:]
+    return cleaned.rstrip("/")[:44]
+
+
+# --------------------------------------------------------------------------
+# App
+# --------------------------------------------------------------------------
+
+def main() -> None:
+    st.set_page_config(page_title=f"{APP_NAME} - Lead Generation Agent",
+                       page_icon="⚡", layout="wide")
+    st.markdown(CSS, unsafe_allow_html=True)
+
+    render_header()
+    prompt, go = render_search_card()
+    render_examples("card")
+    max_results = render_max_leads()
+
+    # --- run --------------------------------------------------------------
+    # Both slots are staked out before the pipeline starts, in the order the
+    # layout wants them. That matters because run_pipeline blocks this thread
+    # for minutes: anything not already on the page stays off it until the
+    # scrape returns, so the feature cards have to exist *before* the call, not
+    # after it, or the page sits empty below the progress card for the whole run.
+    panel = st.empty()
+    features = st.empty()
+
+    result = st.session_state.get("result")
+    if not result:
+        # Before the first run there is nothing to report, so the space goes to
+        # explaining what the agent does instead of sitting empty.
+        with features.container():
+            render_features()
+
+    if go and prompt.strip():
+        # Results live in session_state so clicking Download - which reruns the
+        # whole script - does not kick off another multi-minute scrape.
+        result = run_pipeline(prompt.strip(), max_results, panel)
+        st.session_state["result"] = result
+        features.empty()  # the results below take the space from here on
+    elif go:
+        st.warning("Enter a prompt first, for example “coffee shops in "
+                   "Austin, Texas”.")
+
+    if not result:
+        return
+
+    if result.get("error"):
+        st.error(result["error"])
+        with features.container():
+            render_features()
+        return
+
+    leads = result["leads"]
+    st.markdown('<div class="lf-divider"></div>', unsafe_allow_html=True)
+
+    if not leads:
+        render_empty_state(result.get("location", ""))
+        return
+
+    # --- results ----------------------------------------------------------
+    category = html.escape(result.get("category") or "")
+    location = html.escape(result.get("location") or "")
+    st.markdown(
+        f"""<div class="lf-result-head">
+              <div class="lf-eyebrow">Results</div>
+              <div class="lf-query"><span class="lf-cat">{category}</span>"""
+        + (f'<span class="lf-in">in</span><span class="lf-loc">{location}</span>'
+           if location else "")
+        + "</div></div>",
+        unsafe_allow_html=True,
+    )
+
+    render_metrics(leads)
+    render_quality_strip(leads)
+    render_table(leads)
+
+    if result.get("data"):
+        st.download_button(
+            f"Download {result['filename']}",
+            data=result["data"],
+            file_name=result["filename"],
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
+        )
+        st.caption(
+            "The same file the CLI produces — styled headers, colour-coded "
+            "quality column, sorted best-first."
+        )
+
+
+CSS = """
+<style>
+  /* ---- tokens --------------------------------------------------------- */
+  :root {
+    --ink:        #0F172A;
+    --ink-2:      #475569;
+    --ink-3:      #94A3B8;
+    --line:       #E7ECF5;
+    --line-soft:  #F1F4F9;
+    --brand:      #2563EB;
+    --brand-deep: #1D4ED8;
+    --brand-tint: #EFF4FF;
+    --grad:       linear-gradient(135deg, #2563EB 0%, #4F46E5 100%);
+    --card:       #FFFFFF;
+  }
+
+  /* ---- page shell ----------------------------------------------------- */
+  #MainMenu, footer, header[data-testid="stHeader"] { visibility: hidden; }
+
+  /* The page is a soft lavender wash; the app itself is one white sheet
+     floating on it, which is what gives the layout its edge. */
+  [data-testid="stAppViewContainer"] {
+    background:
+      radial-gradient(1100px 620px at 8% -8%, #EEF2FE 0%, rgba(238,242,254,0) 60%),
+      radial-gradient(900px 700px at 104% 108%, #E8EEFD 0%, rgba(232,238,253,0) 62%),
+      #F7F8FC;
+  }
+  /* Two flat decorations, drawn in CSS so they cost no requests: a dotted
+     grid at the top-left and a wide arc sweeping the bottom-right. */
+  [data-testid="stAppViewContainer"]::before {
+    content: ""; position: fixed; top: 26px; left: 22px;
+    width: 190px; height: 150px; pointer-events: none; z-index: 0;
+    background-image: radial-gradient(#C9D4EE 1.5px, transparent 1.6px);
+    background-size: 17px 17px;
+    -webkit-mask-image: linear-gradient(115deg, #000 12%, transparent 72%);
+            mask-image: linear-gradient(115deg, #000 12%, transparent 72%);
+  }
+  [data-testid="stAppViewContainer"]::after {
+    content: ""; position: fixed; right: -170px; bottom: -240px;
+    width: 620px; height: 620px; border-radius: 50%;
+    border: 1.5px solid #DCE5F8; pointer-events: none; z-index: 0;
+  }
+
+  .block-container {
+    position: relative; z-index: 1;
+    max-width: 1180px;
+    background: var(--card);
+    border: 1px solid #EDF1F8;
+    border-radius: 26px;
+    box-shadow: 0 24px 70px -28px rgba(23,43,99,.20),
+                0 2px 6px rgba(23,43,99,.04);
+    padding: 2.4rem 2.6rem 2.9rem !important;
+    margin-top: 2.1rem; margin-bottom: 3rem;
+  }
+  html, body, [class*="css"] { color: var(--ink); }
+
+  /* ---- header --------------------------------------------------------- */
+  .lf-header { display: flex; align-items: flex-start;
+               justify-content: space-between; gap: 1.5rem;
+               flex-wrap: wrap; margin-bottom: 1.9rem; }
+  .lf-brand-group { display: flex; align-items: center; gap: .95rem; }
+  .lf-logo { width: 46px; height: 46px; border-radius: 14px; flex: none;
+             background: var(--grad); display: flex; align-items: center;
+             justify-content: center;
+             box-shadow: 0 8px 18px -6px rgba(37,99,235,.55); }
+  .lf-brand { font-size: 1.95rem; font-weight: 800; letter-spacing: -.035em;
+              line-height: 1.05; color: var(--ink); }
+  .lf-brand-accent { color: var(--brand); }
+  .lf-tagline { color: var(--ink-2); margin: .18rem 0 0; font-size: .95rem; }
+
+  .lf-badge { display: flex; align-items: center; gap: .7rem;
+              background: linear-gradient(135deg, #F4F7FF, #EEF3FE);
+              border: 1px solid #DDE6FA; border-radius: 14px;
+              padding: .7rem .95rem; }
+  .lf-badge-icon { width: 34px; height: 34px; border-radius: 10px; flex: none;
+                   background: #E1EAFE; color: var(--brand-deep);
+                   display: flex; align-items: center; justify-content: center; }
+  .lf-badge-title { font-size: .88rem; font-weight: 700; color: var(--brand-deep); }
+  .lf-badge-sub { font-size: .76rem; color: var(--ink-2); margin-top: .05rem; }
+
+  /* ---- cards ---------------------------------------------------------- */
+  /* st.container(key=...) stamps st-key-<key> on the block, which is the only
+     per-container hook Streamlit exposes - no wrapper markup needed. */
+  .st-key-lf_search, .st-key-lf_slider {
+    background: #FCFDFF; border: 1px solid var(--line);
+    border-radius: 18px; padding: 1.15rem 1.3rem 1.2rem;
+    /* the help icon is absolutely positioned against this card */
+    position: relative;
+  }
+  .st-key-lf_slider { margin-top: 1.15rem; padding: 1rem 1.3rem; }
+
+  .lf-card-head { display: flex; align-items: center; gap: .7rem;
+                  margin-bottom: .6rem; }
+  .lf-card-icon { width: 36px; height: 36px; border-radius: 50%; flex: none;
+                  background: var(--brand-tint); color: var(--brand);
+                  display: flex; align-items: center; justify-content: center; }
+  .lf-card-label { font-weight: 700; font-size: .95rem; }
+
+  /* Line the input up under the label rather than under the icon. */
+  .st-key-lf_search div[data-testid="stHorizontalBlock"] { padding-left: 2.8rem; }
+  .st-key-lf_search .lf-hint { padding-left: 2.8rem; }
+
+  .lf-hint { color: var(--ink-2); font-size: .82rem; margin-top: .7rem;
+             display: flex; align-items: flex-start; gap: .45rem; }
+  .lf-hint svg { color: var(--brand); flex: none; margin-top: .12rem; }
+
+  .stTextInput input { border-radius: 11px !important;
+       border: 1px solid #DCE3EE !important; background: #fff !important;
+       padding: .72rem .9rem !important; font-size: .95rem !important; }
+  .stTextInput input:focus { border-color: var(--brand) !important;
+       box-shadow: 0 0 0 3px rgba(37,99,235,.14) !important; }
+
+  /* ---- buttons -------------------------------------------------------- */
+  button[kind="primary"] { border: none !important; border-radius: 11px !important;
+       background: var(--grad) !important; color: #fff !important;
+       font-weight: 650 !important; font-size: .92rem !important;
+       padding: .72rem 1.1rem !important;
+       box-shadow: 0 10px 20px -10px rgba(37,99,235,.7) !important; }
+  button[kind="primary"]:hover { filter: brightness(1.06); }
+
+  /* Suggestions, not actions: quiet the secondary buttons right down so they
+     never compete with "Find Leads". */
+  button[kind="secondary"] { border: 1px solid var(--line) !important;
+       background: #fff !important; color: var(--ink-2) !important;
+       border-radius: 13px !important; font-weight: 500 !important;
+       font-size: .84rem !important; padding: .68rem .8rem !important;
+       justify-content: flex-start !important; }
+  button[kind="secondary"]:hover { border-color: #BFD1F7 !important;
+       color: var(--brand-deep) !important; background: #FAFCFF !important; }
+  /* Streamlit centres button labels; the chips read as a list, so left-align. */
+  button[kind="secondary"] p { text-align: left !important; }
+
+  .lf-eyebrow { text-transform: uppercase; letter-spacing: .09em;
+                font-size: .7rem; color: var(--ink-3); font-weight: 700;
+                margin: 1.3rem 0 .55rem; }
+
+  /* ---- max-leads card ------------------------------------------------- */
+  .lf-slider-head { margin-bottom: 0; }
+  .lf-slider-label { font-size: .78rem; color: var(--ink-2); font-weight: 600; }
+  .lf-slider-value { font-size: 1.5rem; font-weight: 800; letter-spacing: -.03em;
+                     line-height: 1.1; }
+  .st-key-lf_slider div[data-testid="stSlider"] { padding-top: .35rem; }
+  /* The big number to the left already states the value - Streamlit's bubble
+     over the thumb would just say it twice. */
+  .st-key-lf_slider div[data-testid="stSliderThumbValue"] { display: none; }
+  .st-key-lf_slider div[data-testid="stSliderTickBar"] { color: var(--ink-3); }
+  .lf-slider-help { color: #C3CCDB; cursor: help; display: block;
+                    line-height: 1; text-align: right; }
+  .lf-slider-help:hover { color: var(--brand); }
+
+  /* ---- feature cards -------------------------------------------------- */
+  .lf-features { display: grid; grid-template-columns: repeat(4, 1fr);
+                 gap: .85rem; margin-top: 1.6rem; }
+  .lf-feature { background: #FCFDFF; border: 1px solid var(--line);
+                border-radius: 16px; padding: 1.05rem 1.05rem 1.15rem; }
+  .lf-feature-icon { width: 38px; height: 38px; border-radius: 11px;
+                     background: var(--tint); color: var(--accent);
+                     display: flex; align-items: center; justify-content: center;
+                     margin-bottom: .7rem; }
+  .lf-feature-title { font-weight: 700; font-size: .9rem; color: var(--accent); }
+  .lf-feature-body { font-size: .79rem; color: var(--ink-2); margin-top: .22rem;
+                     line-height: 1.5; }
+
+  /* ---- live run panel ------------------------------------------------- */
+  .lf-run { display: flex; align-items: center; gap: 1rem; margin-top: 1.5rem;
+            background: linear-gradient(135deg, #F5F8FF, #EFF3FE);
+            border: 1px solid #DFE7FA; border-radius: 18px;
+            padding: 1.05rem 1.2rem; }
+  .lf-run-done { background: linear-gradient(135deg, #F3FBF6, #EEF9F3);
+                 border-color: #CDEBDB; }
+  .lf-run-mark { width: 52px; height: 52px; border-radius: 50%; flex: none;
+                 background: #fff; border: 1px solid #DFE7FA;
+                 display: flex; align-items: center; justify-content: center; }
+  .lf-run-mark-done { border-color: #CDEBDB; color: #0E9F6E; }
+  .lf-radar { width: 11px; height: 11px; border-radius: 50%;
+              background: var(--brand); position: relative; }
+  .lf-radar::after { content: ""; position: absolute; inset: -9px;
+                     border-radius: 50%; border: 2px solid var(--brand);
+                     opacity: .55; animation: lf-ping 1.5s ease-out infinite; }
+  @keyframes lf-ping { 0% { transform: scale(.6); opacity: .7; }
+                       100% { transform: scale(1.35); opacity: 0; } }
+
+  .lf-run-body { flex: 1 1 auto; min-width: 0; }
+  .lf-run-phase { font-weight: 700; font-size: 1rem; }
+  .lf-run-note { font-size: .82rem; color: var(--ink-2); margin-top: .18rem;
+                 overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .lf-run-visual { width: 34%; flex: none; }
+  .lf-run-counter { font-size: .74rem; color: var(--ink-2); margin-top: .3rem;
+                    text-align: right; font-variant-numeric: tabular-nums; }
+  .lf-run-clock { flex: none; background: #fff; border: 1px solid #E3EAF8;
+                  border-radius: 11px; padding: .42rem .75rem;
+                  font-size: .85rem; font-weight: 700; color: var(--brand-deep);
+                  font-variant-numeric: tabular-nums; }
+  .lf-run-done .lf-run-clock { border-color: #CDEBDB; color: #0B7A55; }
+
+  /* A travelling wave, not a percentage: during the scrape we genuinely do not
+     know how far along we are, and a creeping bar would imply we did. */
+  .lf-wave { height: 40px; }
+  .lf-wave svg { width: 100%; height: 100%; overflow: visible; }
+  .lf-wave path { fill: none; stroke: var(--brand); stroke-width: 2;
+                  stroke-linecap: round; }
+  .lf-wave path:first-child { opacity: .9; animation: lf-drift 2.6s linear infinite; }
+  .lf-wave path:last-child  { opacity: .28;
+                              animation: lf-drift 2.6s linear infinite reverse; }
+  @keyframes lf-drift { from { transform: translateX(-120px); }
+                        to   { transform: translateX(0); } }
+
+  .lf-run-track { height: 7px; border-radius: 99px; background: #E3EAF8;
+                  overflow: hidden; }
+  .lf-run-fill { height: 100%; border-radius: 99px; background: var(--grad);
+                 transition: width .25s ease; }
+
+  .lf-divider { height: 1px; background: var(--line); margin: 2rem 0 1.5rem; }
+
+  /* ---- results header ------------------------------------------------- */
+  .lf-query { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap;
+              font-size: 1.62rem; font-weight: 800; letter-spacing: -.03em; }
+  .lf-in { color: var(--ink-3); font-weight: 400; font-size: 1.05rem; }
+  .lf-loc { color: var(--brand); }
+
+  /* ---- metrics -------------------------------------------------------- */
+  .lf-metrics { display: grid; grid-template-columns: repeat(4, 1fr);
+                gap: .85rem; margin: 1.2rem 0 1.1rem; }
+  .lf-metric { background: #FCFDFF; border: 1px solid var(--line);
+               border-radius: 16px; padding: 1.05rem 1.1rem; }
+  .lf-metric-value { font-size: 2rem; font-weight: 800; letter-spacing: -.04em;
+                     line-height: 1.05; }
+  .lf-metric-label { font-size: .84rem; font-weight: 650; margin-top: .3rem; }
+  .lf-metric-sub { font-size: .75rem; color: var(--ink-3); margin-top: .1rem; }
+
+  /* ---- quality meter -------------------------------------------------- */
+  .lf-quality { margin: .3rem 0 1.5rem; }
+  .lf-bar { display: flex; gap: 2px; height: 9px; }
+  .lf-seg { height: 100%; border-radius: 3px; }
+  .lf-legend { display: flex; gap: 1.15rem; margin-top: .6rem; }
+  .lf-legend-item { font-size: .8rem; color: var(--ink-2); display: flex;
+                    align-items: center; gap: .38rem; }
+  .lf-legend-item strong { color: var(--ink); font-weight: 700; }
+  .lf-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+
+  /* ---- table ---------------------------------------------------------- */
+  .lf-table-cap { font-size: .78rem; color: var(--ink-3); font-weight: 600;
+                  margin-bottom: .5rem; }
+  .lf-table-wrap { border: 1px solid var(--line); border-radius: 16px;
+                   overflow: hidden; background: #fff; margin-bottom: 1.4rem; }
+  .lf-table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+  .lf-table thead th { text-align: left; background: #F8FAFD; color: var(--ink-3);
+        font-size: .72rem; text-transform: uppercase; letter-spacing: .07em;
+        padding: .75rem .95rem; border-bottom: 1px solid var(--line);
+        font-weight: 700; }
+  /* Streamlit's base CSS puts borders on every table cell - strip the vertical
+     ones so the table reads as rows, not a grid. */
+  .lf-table th, .lf-table td { border-left: none !important;
+                               border-right: none !important; }
+  .lf-table td { padding: .8rem .95rem; border-bottom: 1px solid var(--line-soft);
+                 vertical-align: middle; }
+  .lf-table tbody tr:last-child td { border-bottom: none; }
+  .lf-table tbody tr:hover { background: #FAFCFF; }
+  .lf-name { font-weight: 650; color: var(--ink); }
+  .lf-addr { font-size: .77rem; color: var(--ink-3); margin-top: .12rem; }
+  .lf-table a { color: var(--brand); text-decoration: none; }
+  .lf-table a:hover { text-decoration: underline; }
+  .lf-blank { color: #CBD3E0; }
+  .lf-nowrap { white-space: nowrap; }
+  .lf-pill { display: inline-block; padding: .22rem .62rem; border-radius: 99px;
+             font-size: .74rem; font-weight: 700; }
+
+  /* ---- empty state ---------------------------------------------------- */
+  .lf-empty { background: #FCFDFF; border: 1px solid var(--line);
+              border-radius: 18px; padding: 2.4rem 1.6rem; text-align: center; }
+  .lf-empty-mark { width: 52px; height: 52px; border-radius: 50%;
+                   background: var(--brand-tint); color: var(--brand);
+                   display: flex; align-items: center; justify-content: center;
+                   margin: 0 auto; }
+  .lf-empty-title { font-weight: 700; font-size: 1.08rem; margin-top: .8rem; }
+  .lf-empty-body { color: var(--ink-2); font-size: .88rem; max-width: 32rem;
+                   margin: .5rem auto 0; line-height: 1.55; }
+
+  /* ---- narrow screens -------------------------------------------------- */
+  @media (max-width: 900px) {
+    .block-container { padding: 1.5rem 1.2rem 2rem !important; border-radius: 18px; }
+    .lf-features, .lf-metrics { grid-template-columns: repeat(2, 1fr); }
+    .lf-run { flex-wrap: wrap; }
+    .lf-run-visual { width: 100%; order: 3; }
+    .st-key-lf_search div[data-testid="stHorizontalBlock"],
+    .st-key-lf_search .lf-hint { padding-left: 0; }
+  }
+  @media (max-width: 560px) {
+    .lf-features, .lf-metrics { grid-template-columns: 1fr; }
+  }
+</style>
+"""
+
+
+if __name__ == "__main__":
+    main()
+
+
+===== .streamlit/config.toml =====
+
+[theme]
+# Pinned to light rather than following the OS: the page is one white sheet on a
+# pale wash, and the quality colours are the spreadsheet's own fills, which are
+# mixed for a light background.
+base = "light"
+primaryColor = "#2563EB"
+# Matches the base of the gradient wash app.py paints, so there is no flash of a
+# different grey before the stylesheet lands.
+backgroundColor = "#F7F8FC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+font = "sans serif"
+
+[server]
+# The pipeline runs for minutes; don't let a slow run look like a dropped session.
+runOnSave = false
+
+[browser]
+gatherUsageStats = false
+
+
+===== tests/test_agent.py =====
+
+"""Offline test suite for the lead generation agent.
+
+    python tests/test_agent.py
+
+No pytest, and no network: every test here runs against fixed inputs, so the
+suite is deterministic and takes under a second. That matters because the two
+stages that *do* touch the network - the Bing Maps scrape and the website crawl
+- depend on live third-party pages, and a test that fails when someone else
+redesigns their homepage is a test that gets ignored.
+
+Those two stages are covered in the ways that can be pinned down:
+    scraper  - the pure parsing helpers that turn a card into a lead
+    enricher - the credibility filter and the HTML extraction, against saved
+               markup, plus the fail-soft paths (empty / None / dead domain)
+
+The live end-to-end run is a manual check, documented in the README.
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+
+# Run from anywhere: put the project root on the path before importing agent.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import openpyxl
+
+from agent.enricher import (
+    _contact_links,
+    _emails_from_html,
+    _is_credible,
+    _is_usable_offdomain,
+    _normalise,
+    _on_domain,
+    enrich_email,
+)
+from agent.exporter import export_to_excel
+from agent.parser import build_query, parse_prompt, topic_slug
+from agent.scorer import score_lead, score_leads, sort_key
+from agent.scraper import _clean, _clean_website, _parse_card_text
+
+_failures: list = []
+_passed = 0
+
+
+def check(label: str, got, want) -> None:
+    global _passed
+    if got != want:
+        _failures.append(f"{label}\n        got  {got!r}\n        want {want!r}")
+        print(f"  FAIL  {label}  (got {got!r}, want {want!r})")
+    else:
+        _passed += 1
+        print(f"  ok    {label}")
+
+
+def section(title: str) -> None:
+    print(f"\n--- {title} " + "-" * max(0, 58 - len(title)))
+
+
+# ---------------------------------------------------------------------------
+# [1] parser
+# ---------------------------------------------------------------------------
+
+def test_parser() -> None:
+    section("parser: prompt -> category + location")
+
+    # The first case is the exact example from the requirements.
+    cases = [
+        ("coffee shops in America", ("coffee shops", "America")),
+        ("find me dentists in Berlin", ("dentists", "Berlin")),
+        ("law firms in Austin, Texas", ("law firms", "Austin, Texas")),
+        ("scrape gyms in New York please", ("gyms", "New York")),
+        ("Please find some bakeries in Chicago.", ("bakeries", "Chicago")),
+        ("show me all law firms in Austin", ("law firms", "Austin")),
+        ("plumbers", ("plumbers", "")),
+        ("in Berlin", ("", "Berlin")),
+        # Split on the LAST " in " so an " in " inside the category survives.
+        ("bed in breakfast places in Rome", ("bed in breakfast places", "Rome")),
+        # A shell pipe can prepend a UTF-8 BOM; it must not reach the query.
+        ("﻿coffee shops in Seattle", ("coffee shops", "Seattle")),
+        ("", ("", "")),
+        ("    ", ("", "")),
+    ]
+    for prompt, want in cases:
+        parsed = parse_prompt(prompt)
+        check(f"parse {prompt!r}", (parsed["category"], parsed["location"]), want)
+
+    check("parse None never raises", parse_prompt(None), {"category": "", "location": ""})
+
+    check("query: both parts", build_query("cafes", "Rome"), "cafes in Rome")
+    check("query: category only", build_query("cafes", ""), "cafes")
+    check("query: location only", build_query("", "Rome"), "Rome")
+    check("query: nothing", build_query("", ""), "")
+
+    check("slug: spaces", topic_slug("coffee shops", ""), "coffee_shops")
+    check("slug: punctuation", topic_slug("law firms!!", "Austin, TX"), "law_firms_austin_tx")
+    check("slug: empty falls back", topic_slug("", ""), "leads")
+    check("slug: length capped", len(topic_slug("x" * 200, "")) <= 60, True)
+
+
+# ---------------------------------------------------------------------------
+# [2][3] scraper - the pure helpers
+# ---------------------------------------------------------------------------
+
+def test_scraper_helpers() -> None:
+    section("scraper: card text parsing")
+
+    card = (
+        "Onda Origins Cafe & Roastery\n"
+        "4.5/5 (71 reviews)\n"
+        "Cafe\n"
+        "5600 Rainier Ave S, Seattle\n"
+        "Closed - Opens 7 AM - +1 206-313-9765\n"
+    )
+    parsed = _parse_card_text(card)
+    check("card name", parsed["name"], "Onda Origins Cafe & Roastery")
+    check("card address", parsed["address"], "5600 Rainier Ave S, Seattle")
+    check("card phone", parsed["phone"], "+1 206-313-9765")
+
+    # "(401 reviews)" matches the phone regex; the rating guard must reject it.
+    review_card = "Some Bakery\n4.2/5 (401 reviews)\n12 Main St, Chicago\n"
+    parsed = _parse_card_text(review_card)
+    check("review count not a phone", parsed["phone"], "")
+    check("address still found", parsed["address"], "12 Main St, Chicago")
+
+    check("empty card", _parse_card_text(""), {"name": "", "address": "", "phone": ""})
+    check("None card", _parse_card_text(None), {"name": "", "address": "", "phone": ""})
+
+    section("scraper: field cleaning")
+    check("clean collapses whitespace", _clean("  Jo's   Coffee \n"), "Jo's Coffee")
+    check("clean None -> blank", _clean(None), "")
+    check("clean 0 -> blank", _clean(0), "")
+
+    check("website scheme added", _clean_website("joscoffee.com"), "http://joscoffee.com")
+    check("website kept", _clean_website("https://joscoffee.com/x"), "https://joscoffee.com/x")
+    check("bing redirect dropped", _clean_website("https://www.bing.com/maps?q=x"), "")
+    check("microsoft stub dropped", _clean_website("http://microsoft.com/x"), "")
+    check("website blank", _clean_website(""), "")
+    check("website None", _clean_website(None), "")
+
+
+# ---------------------------------------------------------------------------
+# [4] enricher
+# ---------------------------------------------------------------------------
+
+def test_enricher_filter() -> None:
+    section("enricher: credibility filter")
+
+    for email in (
+        "info@joscoffee.com",
+        "hello@shop.co.uk",          # 2-letter ccTLD
+        "reception@dental.clinic",    # long gTLD a business really uses
+        "a.b+tag@firm.io",
+    ):
+        check(f"accepts {email}", _is_credible(email), True)
+
+    for email, why in (
+        ("logo@2x.png", "image sprite"),
+        ("sprite@3x.jpg", "image sprite"),
+        ("page@dr.bengregory", "prose run together, no real TLD"),
+        ("x@example.com", "placeholder domain"),
+        ("a@wixpress.com", "site-builder infrastructure"),
+        ("test@yourdomain.com", "template placeholder"),
+        ("deadbeefdeadbeef1234@site.com", "cache-busting hex hash"),
+        ("info@site.zzzzq", "not a real TLD"),
+        ("a@joscoffee.com", "1-char local part"),
+        ("a@b", "no dot in domain"),
+        ("your-email@site.com", "template placeholder"),
+        ("two@at@signs.com", "malformed"),
+    ):
+        check(f"rejects {email} ({why})", _is_credible(email), False)
+
+    check("gmail is usable off-domain", _is_usable_offdomain("bennu@gmail.com"), True)
+    # A real address, but it belongs to the web designer, not the business.
+    check("other company's domain is not", _is_usable_offdomain("hi@webagency.com"), False)
+
+
+def test_enricher_extraction() -> None:
+    section("enricher: HTML extraction")
+
+    page = """<html><head>
+        <style>.logo{background:url(logo@2x.png)}</style>
+        <script>var dsn="tracking@sentry.io";</script></head><body>
+        <a href="mailto:hello@joscoffee.com?subject=hi">Email us</a>
+        <p>Or the owner directly: owner@joscoffee.com</p>
+        <a href="/contact-us">Contact</a>
+        <a href="/about">About</a>
+        <a href="https://facebook.com/joscoffee/about">Facebook</a>
+        <a href="tel:+15124699003">Call</a>
+        </body></html>"""
+
+    emails = _emails_from_html(page)
+    # mailto: IS an email rather than something that looks like one, so it wins.
+    check("mailto ranked first", emails[0], "hello@joscoffee.com")
+    check("mailto query string stripped", "hello@joscoffee.com" in emails, True)
+    check("visible-text email found", "owner@joscoffee.com" in emails, True)
+    check("asset in <style> excluded", "logo@2x.png" in emails, False)
+    check("dsn in <script> excluded", "tracking@sentry.io" in emails, False)
+
+    # Raw-markup pass only fires when nothing else matched.
+    check("attribute fallback", _emails_from_html('<div data-mail="info@bakery.com"></div>'),
+          ["info@bakery.com"])
+    check("no emails on page", _emails_from_html("<p>call us instead</p>"), [])
+    check("malformed markup safe", isinstance(_emails_from_html("<<<>>>"), list), True)
+
+    links = _contact_links(page, "https://joscoffee.com/")
+    check("contact ranked above about",
+          links, ["https://joscoffee.com/contact-us", "https://joscoffee.com/about"])
+    check("offsite link not followed", any("facebook" in link for link in links), False)
+    check("tel: link not followed", any("tel:" in link for link in links), False)
+    check("no links", _contact_links("<p>hi</p>", "https://x.com"), [])
+
+    section("enricher: domain logic")
+    check("same domain", _on_domain("a@joscoffee.com", "www.joscoffee.com"), True)
+    check("subdomain of site", _on_domain("a@mail.joscoffee.com", "joscoffee.com"), True)
+    check("different domain", _on_domain("a@gmail.com", "joscoffee.com"), False)
+    check("unknown site domain", _on_domain("a@gmail.com", ""), False)
+    check("normalise adds scheme", _normalise("joscoffee.com"), "http://joscoffee.com")
+    check("normalise keeps https", _normalise("https://x.com"), "https://x.com")
+    check("normalise blank", _normalise(""), "")
+    check("normalise None", _normalise(None), "")
+
+
+def test_enricher_fail_soft() -> None:
+    """A business with no website must yield a blank cell, never an exception."""
+    section("enricher: fails soft (requirement 7)")
+    check("no website", enrich_email(""), "")
+    check("None website", enrich_email(None), "")
+    check("non-URL junk", enrich_email("not a url at all"), "")
+    # .invalid is reserved by RFC 2606, so this resolves nowhere - offline safe.
+    check("dead domain", enrich_email("http://nope.invalid"), "")
+
+
+# ---------------------------------------------------------------------------
+# [5] scorer
+# ---------------------------------------------------------------------------
+
+def test_scorer() -> None:
+    section("scorer: High / Medium / Low")
+
+    check("3 channels -> High",
+          score_lead({"email": "a@b.com", "phone": "1", "website": "x"}), "High")
+    check("2 channels -> Medium", score_lead({"email": "a@b.com", "phone": "1"}), "Medium")
+    check("1 channel -> Low", score_lead({"phone": "1"}), "Low")
+    check("0 channels -> Low", score_lead({}), "Low")
+    check("whitespace is not a channel",
+          score_lead({"email": "   ", "phone": "1", "website": "x"}), "Medium")
+    check("None fields safe",
+          score_lead({"email": None, "phone": None, "website": None}), "Low")
+
+    scored = score_leads([{"email": "a@b.com", "phone": "1", "website": "x"}, {}])
+    check("score_leads tags in place", [lead["quality"] for lead in scored], ["High", "Low"])
+
+    # Ties break alphabetically so two runs of the same query produce the same file.
+    rows = [{"name": "Zebra Co", "quality": "High"},
+            {"name": "Acme", "quality": "Low"},
+            {"name": "Beta", "quality": "High"}]
+    check("best first, then alphabetical",
+          [lead["name"] for lead in sorted(rows, key=sort_key)], ["Beta", "Zebra Co", "Acme"])
+    check("unknown quality sorts last", sort_key({"name": "x", "quality": "Bogus"})[0], 3)
+    check("unscored lead is scored on the fly",
+          sort_key({"name": "x", "email": "a@b.com", "phone": "1", "website": "y"})[0], 0)
+
+
+# ---------------------------------------------------------------------------
+# [6] exporter
+# ---------------------------------------------------------------------------
+
+def test_exporter() -> None:
+    section("exporter: styled xlsx")
+
+    leads = [
+        {"name": "Low Co", "email": "", "phone": "", "website": "",
+         "address": "", "location": "Rome"},
+        {"name": "High Co", "email": "a@high.com", "phone": "123", "website": "http://high.com",
+         "address": "1 Via Roma, Rome", "location": "Rome"},
+        # None rather than "" - the scraper never emits None, but the exporter
+        # must not print the string "None" into a cell if anything ever does.
+        {"name": "Mid Co", "email": None, "phone": "456", "website": "http://mid.com",
+         "address": None, "location": "Rome"},
+    ]
+
+    original_cwd = os.getcwd()
+    workdir = tempfile.mkdtemp(prefix="leadforge-test-")
+    try:
+        os.chdir(workdir)
+        filename = export_to_excel(leads, "coffee shops")
+        check("filename from topic", filename, "leads_coffee_shops.xlsx")
+
+        sheet = openpyxl.load_workbook(os.path.join(workdir, filename))["Leads"]
+
+        check("required columns", [cell.value for cell in sheet[1]],
+              ["Business Name", "Email", "Phone Number", "Website", "Location", "Quality"])
+        check("one row per lead", sheet.max_row, len(leads) + 1)
+        check("sorted best first", [sheet.cell(r, 1).value for r in (2, 3, 4)],
+              ["High Co", "Mid Co", "Low Co"])
+        check("quality column", [sheet.cell(r, 6).value for r in (2, 3, 4)],
+              ["High", "Medium", "Low"])
+
+        # openpyxl writes "" as a genuinely empty cell, which reads back as None.
+        # Either way the cell is blank - what matters is it is not "None".
+        check("missing email is blank", sheet.cell(3, 2).value in (None, ""), True)
+        check("missing phone is blank", sheet.cell(4, 3).value in (None, ""), True)
+        check("address falls back to location", sheet.cell(3, 5).value, "Rome")
+
+        check("email is a mailto link", sheet.cell(2, 2).hyperlink.target, "mailto:a@high.com")
+        check("website is a link", sheet.cell(2, 4).hyperlink.target, "http://high.com")
+        check("blank cell has no link", sheet.cell(4, 2).hyperlink, None)
+
+        check("High is green", sheet.cell(2, 6).fill.fgColor.rgb, "00C6EFCE")
+        check("Medium is amber", sheet.cell(3, 6).fill.fgColor.rgb, "00FFEB9C")
+        check("Low is grey", sheet.cell(4, 6).fill.fgColor.rgb, "00D9D9D9")
+        check("header row frozen", sheet.freeze_panes, "A2")
+        check("filter covers the data", sheet.auto_filter.ref, "A1:F4")
+
+        # An empty result must still be a valid workbook, never invented rows.
+        empty = openpyxl.load_workbook(
+            os.path.join(workdir, export_to_excel([], "nothing found")))["Leads"]
+        check("empty run: header only", empty.max_row, 1)
+    finally:
+        os.chdir(original_cwd)
+
+
+# ---------------------------------------------------------------------------
+# pipeline wiring
+# ---------------------------------------------------------------------------
+
+def test_stdout_survives_odd_names() -> None:
+    """Regression: an unprintable business name used to kill the run.
+
+    On Windows a redirected stdout gets the locale encoding (cp1252), and
+    printing a name it cannot represent raised UnicodeEncodeError - in the
+    progress loop, after the scrape and before the export, so the run's whole
+    output was lost. main() now reconfigures the stream to replace instead.
+    """
+    section("cli: stdout cannot be broken by a business name")
+
+    import io
+
+    import main as cli
+
+    cli._make_stdout_unbreakable()
+    check("stdout replaces instead of raising", sys.stdout.errors, "replace")
+
+    # A stream that genuinely cannot encode the name, driven the way main.py
+    # drives it. cp1252 has no Japanese, so this is the real failure case.
+    original = sys.stdout
+    narrow = io.TextIOWrapper(io.BytesIO(), encoding="cp1252", errors="replace")
+    try:
+        sys.stdout = narrow
+        lead = {"name": "カフェ 北京 Coffee", "email": "", "phone": "1", "website": ""}
+        print(f"  [1/1] {lead['name'][:36]:38} -")   # the line that used to raise
+        cli._print_summary("cafes in Tokyo", [lead], "leads_cafes.xlsx")
+        outcome = "printed"
+    except UnicodeEncodeError as exc:
+        outcome = f"raised UnicodeEncodeError: {exc}"
+    finally:
+        sys.stdout = original
+        narrow.close()
+    check("unprintable name reaches the export", outcome, "printed")
+
+    # A stream with no reconfigure() at all must not bring the helper down.
+    original = sys.stdout
+    try:
+        sys.stdout = io.StringIO()
+        cli._make_stdout_unbreakable()
+        outcome = "tolerated"
+    except Exception as exc:
+        outcome = f"raised {type(exc).__name__}"
+    finally:
+        sys.stdout = original
+    check("stream without reconfigure() tolerated", outcome, "tolerated")
+
+
+def test_pipeline_contract() -> None:
+    """The stages have to agree on the shape of a lead dict, end to end."""
+    section("pipeline: stages fit together")
+
+    parsed = parse_prompt("find me coffee shops in Austin, Texas")
+    query = build_query(parsed["category"], parsed["location"])
+    check("prompt -> query", query, "coffee shops in Austin, Texas")
+
+    # What the scraper hands on, with the enricher's contribution filled in.
+    lead = {"name": "Jo's Coffee", "phone": "(512) 469-9003",
+            "website": "http://joscoffee.com", "address": "242 W 2nd St, Austin, TX",
+            "location": "Austin, Texas", "email": "info@joscoffee.com"}
+    lead["quality"] = score_lead(lead)
+    check("complete lead scores High", lead["quality"], "High")
+
+    original_cwd = os.getcwd()
+    workdir = tempfile.mkdtemp(prefix="leadforge-test-")
+    try:
+        os.chdir(workdir)
+        filename = export_to_excel([lead], parsed["category"])
+        sheet = openpyxl.load_workbook(os.path.join(workdir, filename))["Leads"]
+        check("exported row matches the lead",
+              [sheet.cell(2, c).value for c in range(1, 7)],
+              ["Jo's Coffee", "info@joscoffee.com", "(512) 469-9003",
+               "http://joscoffee.com", "242 W 2nd St, Austin, TX", "High"])
+    finally:
+        os.chdir(original_cwd)
+
+
+def main() -> int:
+    print("=" * 66)
+    print(" LEAD AGENT - OFFLINE TEST SUITE")
+    print("=" * 66)
+
+    for test in (
+        test_parser,
+        test_scraper_helpers,
+        test_enricher_filter,
+        test_enricher_extraction,
+        test_enricher_fail_soft,
+        test_scorer,
+        test_exporter,
+        test_stdout_survives_odd_names,
+        test_pipeline_contract,
+    ):
+        test()
+
+    print("\n" + "=" * 66)
+    if _failures:
+        print(f" {len(_failures)} FAILED, {_passed} passed")
+        for failure in _failures:
+            print(f"   x {failure}")
+        print("=" * 66)
+        return 1
+
+    print(f" ALL {_passed} CHECKS PASSED")
+    print("=" * 66)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+
+--------------------------------------------------------------------------------
+4. README
+--------------------------------------------------------------------------------
+
+# Lead Generation Agent
+
+A Python agent that turns a plain-English prompt into a spreadsheet of sales
+leads.
+
+Give it "dentists in Manchester" and it drives Bing Maps with Playwright,
+collects the businesses it finds, then - the part that matters - follows each
+business's website and crawls it for a contact email, which maps never publish.
+Every lead is scored High / Medium / Low on how reachable it is, and the results
+are written to a styled Excel file with the best leads at the top.
+
+
+## Requirements
+
+Python 3.10 or newer (Playwright needs it).
+
+
+## 1. Install dependencies
+
+    python -m venv venv
+    venv\Scripts\activate            # Windows
+    # source venv/bin/activate       # macOS / Linux
+
+    pip install -r requirements.txt
+
+
+## 2. Configure the browser automation (REQUIRED - do not skip)
+
+Playwright needs its own Chromium build. Installing the pip package alone is
+not enough:
+
+    playwright install chromium
+
+This downloads about 150MB the first time. If you skip it, every search fails
+with "Executable doesn't exist at ...chrome.exe".
+
+
+## 3. Run the agent
+
+    python main.py "coffee shops in Austin, Texas"
+    python main.py "law firms in Chicago" -n 25
+    python main.py                       # no argument - prompts you interactively
+
+Flags:
+
+    -n, --max-results    Maximum leads to collect (default 20)
+    --show-browser       Run Chromium visibly so you can watch it drive the map
+
+--show-browser is useful for demos: you see the real browser open Bing Maps,
+the results panel populate, and the scroll pull in more listings. It is slower
+than the default headless mode because the actions are deliberately paced to
+stay legible. Don't close the window mid-run.
+
+There is also a browser front-end over the same pipeline:
+
+    streamlit run app.py                 # then open http://localhost:8501
+
+Type a prompt, watch the live progress panel, read the results table, download
+the spreadsheet. Give the page a few seconds to finish loading before typing.
+The CLI needs none of this - streamlit is the only dependency in
+requirements.txt that exists solely for the UI.
+
+
+## 4. Providing a search prompt
+
+The prompt is plain English, in the form "<business type> in <location>":
+
+    "coffee shops in America"
+    "dentists in Manchester"
+    "law firms in Austin, Texas"
+    "find me bakeries in Chicago"
+
+The agent splits on the last " in " to separate the category from the location,
+and strips lead-in words like "find me" or "scrape".
+
+IMPORTANT - qualify ambiguous city names. Bing geocodes the location out of the
+prompt, and an ambiguous name makes it silently fall back to YOUR OWN location.
+Use "Portland, Oregon" rather than "Portland". Country-level locations such as
+"in America" parse correctly but return very few results, because a whole
+country is not a map viewport - use a city for a real run.
+
+
+## 5. Where the Excel file lands
+
+The workbook is written to THE DIRECTORY YOU RUN THE COMMAND FROM, named
+leads_<topic>.xlsx - so "dentists in Manchester" produces leads_dentists.xlsx.
+The exact filename is printed in the summary block at the end of every run:
+
+    ====================================================
+     LEAD GENERATION SUMMARY
+    ====================================================
+     Search query      : coffee shops in Austin, Texas
+     Leads collected   : 10
+     Emails enriched   : 7/10
+     Phone numbers     : 9/10
+     Quality           : 7 High / 2 Medium / 1 Low
+     Saved to          : leads_coffee_shops.xlsx
+    ====================================================
+
+Columns: Business Name | Email | Phone Number | Website | Location | Quality
+
+Rows are sorted best-first, the header row is frozen, emails and websites are
+clickable, and the Quality cell is colour-coded green / amber / grey.
+
+
+## How it works
+
+    prompt
+      -> [1] parse intent      {category, location}
+      -> [2] browser search    Playwright drives Bing Maps
+      -> [3] extract listings  name, phone, website, address
+      -> [4] enrich            visit each website, crawl /contact, find email
+      -> [5] score quality     High / Medium / Low
+      -> [6] export            styled leads_<topic>.xlsx, best leads first
+      -> [7] summary           query, counts, filename
+
+One file per stage in agent/, each doing one job.
+
+
+### Email enrichment - the interesting part
+
+Bing and Google Maps give you a phone number and a website, but almost never an
+email. That missing field is the difference between a business directory and a
+list a salesperson can actually work, so the agent goes and gets it:
+
+  1. Fetch the business homepage.
+  2. Read any mailto: links - the strongest possible signal, since a mailto:
+     IS an email rather than something that merely looks like one.
+  3. Scan the visible text, with <script>/<style> stripped so asset URLs
+     cannot match.
+  4. If nothing yet, find and fetch the best contact / about page and repeat.
+  5. Prefer an address on the business's own domain.
+
+The naive version of this - running an email regex over raw HTML - produces
+garbage. "logo@2x.png" matches the pattern perfectly, and so does prose like
+"follow our facebook page@dr.bengregory". Extracted addresses are therefore
+filtered against known asset extensions, placeholder domains (example.com,
+wixpress.com), cache-busting hex hashes, and a real-TLD check. An address on
+someone else's domain is rejected unless it is free mail (gmail, outlook, ...),
+because otherwise it is usually the web designer who built the site - a real
+email, but for the wrong business.
+
+Hit rate is around 50% on live sites. That is the honest number: plenty of
+small businesses only expose a contact FORM, and no crawler can invent an
+address that isn't published.
+
+
+### Lead scoring
+
+    High     email AND phone AND website - reachable three ways
+    Medium   any two of the three
+    Low      one or none
+
+
+## Why these tools
+
+Playwright over Selenium. The Bing Maps results panel is rendered by JavaScript
+after the map settles. Playwright auto-waits for elements to appear instead of
+requiring hand-tuned sleep() calls, which makes the scraper markedly less flaky.
+
+Bing Maps over Google Maps. Google actively fights automation and reshuffles its
+DOM often, so Google-based scrapers break constantly. Bing is far more stable to
+drive - and it turned out to expose structured data, which Google does not:
+every result card carries a data-entity attribute holding a JSON record of the
+business (title, address, phone, website). Reading that JSON is much more
+durable than scraping rendered text, because Bing's visible CSS classes are
+hashed module names (listingItem_fPE1q) that rotate between deployments. The
+scraper parses the JSON first and falls back to parsing the card's text only if
+the attribute ever disappears.
+
+requests + BeautifulSoup for the enrichment crawl, not Playwright. Contact pages
+are ordinary static HTML. Booting a browser for each one would be an order of
+magnitude slower for no benefit.
+
+openpyxl over csv. The whole point of the Quality column is seeing it at a
+glance, which needs colour fills, a frozen header and clickable links.
+
+
+## Design decisions and limits
+
+Missing data is left blank, never faked. If a business publishes no phone, the
+cell is empty. If a search returns nothing, the agent says so and writes no file
+rather than inventing placeholder rows - a lead sheet with fake businesses in it
+is worse than no lead sheet.
+
+Bing decides how many results a query gets. Some searches return a scrollable
+panel of ~24 businesses; others return a 5-card summary that never grows. -n is
+an upper bound, not a guarantee, and the agent will not pad the list to reach it.
+
+It fails soft, everywhere. Dead domains, expired certificates, timeouts, 403s
+and malformed listings are all caught and turned into empty fields. One bad
+website cannot end a run.
+
+It's polite. A real User-Agent, a delay between requests, capped page fetches
+per site, and hard timeouts. It collects only public business-listing data.
+
+Intent parsing is regex, not an LLM. The prompts are short and formulaic, so
+splitting on the last " in " is honest and has no dependencies. An LLM parser
+would handle messier phrasing - that is future work, not something claimed here.
+
+Runtime is a few minutes. Roughly 20-40s for the map plus ~10s per website
+crawled, run sequentially to stay polite. Crawling concurrently would be the
+obvious speedup.
+
+
+## Troubleshooting
+
+    "Executable doesn't exist at ...chrome.exe"
+        Run: playwright install chromium
+
+    "No businesses found for that search"
+        Usually an ambiguous city. Add a state or country:
+        "Portland, Oregon" rather than "Portland".
+
+    Results are from your own city, not the one you asked for
+        Same cause - qualify the location as above.
+
+    Fewer leads than -n
+        Bing served fewer results for that query. Not a bug.
+
+    Few emails found
+        Normal. Many small businesses publish only a contact form.
+
+
+## Tests
+
+    python tests/test_agent.py     ->  ALL 112 CHECKS PASSED
+
+No pytest, no network, under a second. It covers prompt parsing, the card and
+text parsers, the email credibility filter and HTML extraction, the scoring
+rules, the styled export read back cell by cell, and the fail-soft paths
+(empty / None / dead domain).
+
+The two stages that talk to the internet are deliberately not asserted against
+live pages - a test that fails when a bakery redesigns its homepage is a test
+everyone learns to ignore. Their pure logic is covered above; the live run is
+the manual check:
+
+    python main.py "coffee shops in Austin, Texas" -n 6
+
+
+--------------------------------------------------------------------------------
+5. REQUIREMENTS COVERAGE
+--------------------------------------------------------------------------------
+
+Each requirement, where it is implemented, and how it was verified.
+
+ 1. Accepts a natural-language prompt describing lead type and target location
+    -> main.py (argparse, or interactive input() when run with no argument)
+    Verified: python main.py "find me coffee shops in Austin, Texas"
+
+ 2. Extracts business category and location from the prompt
+    -> agent/parser.py :: parse_prompt()
+    Verified with the requirement's own example:
+      "coffee shops in America" -> category "coffee shops", location "America"
+    Also: "find me dentists in Berlin" -> dentists / Berlin
+          "law firms in Austin, Texas" -> law firms / Austin, Texas
+          "plumbers" -> plumbers / (blank)
+
+ 3. Uses browser automation on a map / business-listing site
+    -> agent/scraper.py, Playwright driving Chromium against Bing Maps
+    Watch it live: python main.py "bakeries in Chicago" --show-browser
+
+ 4. Searches by the parsed category + location
+    -> agent/scraper.py :: search_leads() searches "<category> in <location>"
+
+ 5. Collects business name, email, phone number and website
+    -> scraper.py gets name / phone / website / address from the card JSON
+    -> enricher.py gets the email by crawling the business's own website
+
+ 6. Collects MULTIPLE leads, not just one
+    -> scraper.py :: _load_more_results() scrolls the panel for more cards
+    Verified: 10 leads (Austin), 12 (Manchester), 10 (Chicago), 8 (Portland OR)
+
+ 7. Handles missing info - blank instead of crashing
+    -> try/except around every extraction and every network call; missing
+       values become "" and flow through to a blank cell
+    Verified: exports containing blank Email and Phone cells completed
+    normally. Blank URLs, None URLs and dead domains all return "" safely.
+
+ 8. Saves leads into an Excel .xlsx file
+    -> agent/exporter.py :: export_to_excel() using openpyxl
+
+ 9. Excel has clear columns for Business Name, Email, Phone Number, Website,
+    Location
+    -> exporter.py HEADERS. Actual header row read back from a generated file:
+       Business Name | Email | Phone Number | Website | Location | Quality
+       (All five required columns present; Quality is an extra.)
+
+10. Meaningful filename
+    -> leads_<topic>.xlsx via parser.topic_slug()
+    Verified: leads_coffee_shops.xlsx, leads_dentists.xlsx, leads_law_firms.xlsx
+
+11. Prints a clear summary: search query + number of leads collected/saved
+    -> main.py :: _print_summary(), see the block in section 4 above
+
+12. Runs without runtime errors
+    -> ~15 full end-to-end runs with no unhandled exceptions;
+       python -m compileall passes; all modules import cleanly.
+       Committed test suite: python tests/test_agent.py -> 112 checks, 0 fail.
+       Edge cases that finish cleanly: nonsense query (0 leads, no file
+       written, exit 0), empty prompt, prompt with no location.
+
+    One bug was found and fixed during final testing, worth recording because
+    it is the exact failure mode requirement 7 exists to prevent. Running the
+    CLI with stdout redirected to a file ("python main.py ... > run.log")
+    crashed with UnicodeEncodeError on any business name containing a character
+    outside cp1252 - a Japanese cafe name, for example. Windows gives a
+    redirected stdout the locale encoding rather than UTF-8, and the crash
+    landed in the per-lead progress loop: after the minutes of scraping, before
+    the export, so one unprintable name discarded the whole run. Fixed by
+    main.py :: _make_stdout_unbreakable(), which reconfigures stdout and stderr
+    with errors="replace" - the console keeps its own encoding, so accented
+    Latin names still render correctly, and anything unrepresentable degrades
+    to "?" instead of raising. There is a regression test for it in
+    tests/test_agent.py. The .xlsx was never affected: openpyxl writes UTF-8,
+    so the spreadsheet always held the correct characters.
+
+13. README explains install, browser config, run, prompt, and output location
+    -> section 4 above, and README.md in the project folder
+
+14. No node_modules or virtual-environment folders
+    -> .gitignore excludes venv/, .venv/, env/, node_modules/, __pycache__/
+       and generated *.xlsx (keeping sample_leads.xlsx).
+       The submitted folder contains none of them.
+
+
+BEFORE ZIPPING / SUBMITTING THE FOLDER, clear generated files:
+
+    Remove-Item leads_*.xlsx -Force
+    Get-ChildItem -Recurse -Directory -Force -Filter "__pycache__" |
+        Remove-Item -Recurse -Force
+
+Keep sample_leads.xlsx - it is an example output, included deliberately.
+
+################################################################################
+#                             END OF SUBMISSION                                #
+################################################################################

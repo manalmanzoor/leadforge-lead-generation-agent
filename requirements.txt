@@ -1,0 +1,7 @@
+playwright>=1.61
+beautifulsoup4
+openpyxl
+requests
+
+# Web UI only - the CLI (main.py) runs without this.
+streamlit>=1.40
