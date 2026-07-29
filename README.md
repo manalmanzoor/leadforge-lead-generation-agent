@@ -134,8 +134,6 @@ and the Quality cell is colour-coded green / amber / grey.
 
 <img width="638" height="277" alt="image" src="https://github.com/user-attachments/assets/b11dcc9d-3398-41e0-9810-27819c39bd7c" />
 
-**CLI**
-
 <img width="632" height="278" alt="image" src="https://github.com/user-attachments/assets/f9d0dc1e-a3d2-4437-b016-721b6402b1b7" />
 <img width="635" height="284" alt="image" src="https://github.com/user-attachments/assets/a2d2ed25-0c1c-4a1b-8d3f-c060ba60fa5b" />
 
